@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.lwmp.Player</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>lwmp</name>
+  <summary>Lightweight GPU-accelerated Linux media player</summary>
+  <description>
+    <p>
+      lwmp is a fast, minimal, privacy-conscious Linux desktop media player built
+      in Rust with an OpenGL/EGL Liquid Glass interface and libmpv playback engine.
+    </p>
+    <p>
+      Playback stays local and focused: open local video/audio files or folders,
+      seek cleanly, switch audio and subtitle tracks, adjust playback speed and
+      aspect ratio, and inspect diagnostics without telemetry or network scripts.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.lwmp.Player.desktop</launchable>
+  <provides>
+    <binary>lwmp</binary>
+  </provides>
+  <url type="homepage">https://github.com/ShadowGhost5587/lwmp</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-29">
+      <description>
+        <p>Initial hardened Linux release with recoverable error handling, software decoding fallback, diagnostics report, and Flatpak packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

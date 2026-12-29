@@ -1,1 +1,9 @@
 target/
+backup/
+.cargo/
+.flatpak-builder/
+build-dir/
+repo/
+vendor/
+*.flatpak
+

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=lwmp
+GenericName=Media Player
+Comment=Lightweight GPU-accelerated Linux media player powered by libmpv
+Exec=lwmp %F
+Icon=io.github.lwmp.Player
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Video;Player;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/x-flv;video/mp2t;video/mpeg;video/ogg;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/wav;audio/mp4;audio/aac;
+Keywords=video;audio;player;movie;mpv;media;

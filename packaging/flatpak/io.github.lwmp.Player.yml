@@ -1,0 +1,99 @@
+app-id: io.github.lwmp.Player
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: lwmp
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --socket=pulseaudio
+  - --filesystem=xdg-videos:ro
+  - --filesystem=xdg-music:ro
+
+add-extensions:
+  org.freedesktop.Platform.ffmpeg-full:
+    directory: lib/ffmpeg
+    version: '24.08'
+    add-ld-path: .
+    no-autodownload: false
+    autodelete: false
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/lwmp/cargo
+    RUST_BACKTRACE: '1'
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/man
+  - '*.la'
+  - '*.a'
+
+modules:
+  - name: libass
+    buildsystem: autotools
+    config-opts:
+      - --disable-static
+      - --enable-shared
+    sources:
+      - type: git
+        url: https://github.com/libass/libass.git
+        tag: 0.17.5
+
+  - name: libplacebo
+    buildsystem: meson
+    config-opts:
+      - -Dopengl=enabled
+      - -Dvulkan=disabled
+      - -Ddemos=false
+      - -Dtests=false
+    sources:
+      - type: git
+        url: https://github.com/haasn/libplacebo.git
+        tag: v7.387.0
+        disable-submodules: false
+
+  - name: mpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dmanpage-build=disabled
+      - -Dlua=disabled
+      - -Djavascript=disabled
+      - -Degl=enabled
+      - -Dwayland=enabled
+      - -Dx11=enabled
+      - -Dvaapi=enabled
+      - -Dlibplacebo=enabled
+    sources:
+      - type: git
+        url: https://github.com/mpv-player/mpv.git
+        tag: v0.42.0
+
+  - name: lwmp
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline
+      - install -Dm755 target/release/lwmp /app/bin/lwmp
+      - install -Dm644 packaging/flatpak/io.github.lwmp.Player.desktop /app/share/applications/io.github.lwmp.Player.desktop
+      - install -Dm644 packaging/flatpak/io.github.lwmp.Player.metainfo.xml /app/share/metainfo/io.github.lwmp.Player.metainfo.xml
+      - install -Dm644 packaging/flatpak/io.github.lwmp.Player.svg /app/share/icons/hicolor/scalable/apps/io.github.lwmp.Player.svg
+      - mkdir -p /app/lib/ffmpeg
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - target
+          - backup
+          - .git
+          - .flatpak-builder
+          - build-dir
+          - repo

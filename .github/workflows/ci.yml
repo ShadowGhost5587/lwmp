@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    name: Format, Lint, Test & Release Smoke Check
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries and packaging validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libmpv-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            desktop-file-utils \
+            appstream
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit and libmpv recovery tests
+        run: cargo test --all-targets
+
+      - name: Validate Flatpak desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate packaging/flatpak/io.github.lwmp.Player.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.github.lwmp.Player.metainfo.xml
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run binary smoke checks
+        run: |
+          ./target/release/lwmp --version
+          ./target/release/lwmp --diagnostics
+          test -s "${XDG_STATE_HOME:-$HOME/.local/state}/lwmp/lwmp.log"
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwmp-linux-x86_64
+          path: |
+            target/release/lwmp
+            packaging/flatpak/io.github.lwmp.Player.desktop
+            packaging/flatpak/io.github.lwmp.Player.metainfo.xml
+            packaging/flatpak/io.github.lwmp.Player.svg
