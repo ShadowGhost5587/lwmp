@@ -1,0 +1,27 @@
+[package]
+name = "lwmp"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight, modern 4K media player powered by Rust, egui (OpenGL), and libmpv"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "wayland",
+    "x11",
+    "default_fonts",
+] }
+egui = "0.38"
+egui_glow = "0.38"
+glow = "0.17"
+raw-window-handle = "0.6"
+resvg = "0.51"
+rfd = "0.17"
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
