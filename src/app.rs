@@ -1,5 +1,6 @@
+use core::ffi::{CStr, c_void};
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,12 +10,13 @@ use egui::{
     Align, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Rect, ResizeDirection,
     RichText, Sense, Stroke, Ui, ViewportCommand, WindowLevel, pos2, vec2,
 };
-use raw_window_handle::HasDisplayHandle;
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
+use crate::diag;
 use crate::icons::{
     IconKind, IconSet, draw_iina_emblem, icon_button, osc_play_button, traffic_light_group,
 };
-use crate::mpv::{MpvPlayer, PlayerEvent, TrackKind};
+use crate::mpv::{MpvPlayer, PlaybackState, PlayerEvent, TrackKind};
 use crate::playlist::{
     MEDIA_EXTENSIONS, Playlist, SUBTITLE_EXTENSIONS, format_time, is_supported_media,
     is_supported_subtitle,
@@ -27,6 +29,8 @@ use crate::theme::{
 use crate::video_canvas::{
     VideoSurface, make_glass_backdrop_callback, make_paint_callback, make_video_thumb_callback,
 };
+
+type ProcAddrFn = Arc<dyn Fn(&CStr) -> *const c_void + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickTab {
@@ -44,7 +48,6 @@ enum OverlayPanel {
 #[derive(Debug)]
 enum DialogResult {
     MediaReplace(Vec<PathBuf>),
-    MediaAppend(Vec<PathBuf>),
     Folder(PathBuf),
     Subtitle(PathBuf),
     Cancelled,
@@ -69,7 +72,10 @@ const GLASS_TINT_CARD: [f32; 4] = [0.08, 0.09, 0.12, 0.34];
 const GLASS_TINT_PILL: [f32; 4] = [0.09, 0.10, 0.13, 0.28];
 
 pub struct LwmpApp {
-    player: MpvPlayer,
+    player: Option<MpvPlayer>,
+    fallback_state: PlaybackState,
+    get_proc_address: Option<ProcAddrFn>,
+    raw_display: Option<RawDisplayHandle>,
     surface: Arc<Mutex<Option<VideoSurface>>>,
     icons: IconSet,
     playlist: Playlist,
@@ -98,40 +104,28 @@ pub struct LwmpApp {
     startup_frames: u8,
     dialog_rx: Option<Receiver<DialogResult>>,
     init_error: Option<String>,
+    playback_error: Option<String>,
+    hwdec_retried_for_current: bool,
+    consecutive_load_errors: usize,
 }
 
 impl LwmpApp {
     pub fn new(cc: &CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
         configure_egui_style(&cc.egui_ctx);
         let icons = IconSet::new(&cc.egui_ctx);
-
-        let player = match MpvPlayer::new(cc.egui_ctx.clone()) {
-            Ok(p) => p,
-            Err(err) => panic!("Failed to initialize libmpv: {err}"),
-        };
-
-        let mut init_error = None;
-        let surface = if let Some(get_proc) = cc.get_proc_address.clone() {
-            let raw_display = cc.display_handle().ok().map(|d| d.as_raw());
-            match player.create_renderer(cc.egui_ctx.clone(), get_proc, raw_display) {
-                Ok(renderer) => Arc::new(Mutex::new(Some(VideoSurface::new(renderer)))),
-                Err(err) => {
-                    init_error = Some(err);
-                    Arc::new(Mutex::new(None))
-                }
-            }
-        } else {
-            init_error = Some("OpenGL get_proc_address is unavailable".to_string());
-            Arc::new(Mutex::new(None))
-        };
-
-        let playlist = Playlist::default();
+        let get_proc_address = cc.get_proc_address.clone();
+        let raw_display = cc.display_handle().ok().map(|d| d.as_raw());
+        let (player, surface_opt, init_error) =
+            Self::init_backend(&cc.egui_ctx, get_proc_address.as_ref(), raw_display);
 
         Self {
             player,
-            surface,
+            fallback_state: PlaybackState::default(),
+            get_proc_address,
+            raw_display,
+            surface: Arc::new(Mutex::new(surface_opt)),
             icons,
-            playlist,
+            playlist: Playlist::default(),
             panel: OverlayPanel::None,
             last_panel: OverlayPanel::QuickSettings(QuickTab::Video),
             last_quick_tab: QuickTab::Video,
@@ -157,7 +151,149 @@ impl LwmpApp {
             startup_frames: 0,
             dialog_rx: None,
             init_error,
+            playback_error: None,
+            hwdec_retried_for_current: false,
+            consecutive_load_errors: 0,
         }
+    }
+
+    fn init_backend(
+        egui_ctx: &egui::Context,
+        get_proc_address: Option<&ProcAddrFn>,
+        raw_display: Option<RawDisplayHandle>,
+    ) -> (Option<MpvPlayer>, Option<VideoSurface>, Option<String>) {
+        let player = match MpvPlayer::new(egui_ctx.clone()) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!(
+                    "libmpv failed to initialize ({err}). Verify libmpv / mpv libraries are installed."
+                );
+                diag::log("ERROR", &msg);
+                return (None, None, Some(msg));
+            }
+        };
+
+        let Some(get_proc) = get_proc_address else {
+            let msg = "OpenGL function loader (get_proc_address) is unavailable.".to_string();
+            diag::log("ERROR", &msg);
+            return (Some(player), None, Some(msg));
+        };
+
+        match player.create_renderer(egui_ctx.clone(), Arc::clone(get_proc), raw_display) {
+            Ok(renderer) => (Some(player), Some(VideoSurface::new(renderer)), None),
+            Err(err) => {
+                let msg = format!("OpenGL video renderer setup failed ({err}).");
+                diag::log("ERROR", &msg);
+                (Some(player), None, Some(msg))
+            }
+        }
+    }
+
+    fn retry_backend_init(&mut self, ctx: &egui::Context) {
+        if let Ok(mut guard) = self.surface.lock() {
+            *guard = None;
+        }
+        self.player = None;
+        let (player, surface_opt, init_error) =
+            Self::init_backend(ctx, self.get_proc_address.as_ref(), self.raw_display);
+        self.player = player;
+        if let Ok(mut guard) = self.surface.lock() {
+            *guard = surface_opt;
+        }
+        self.init_error = init_error;
+        if self.init_error.is_none() {
+            self.show_osd("Playback engine initialized");
+        }
+    }
+
+    fn state(&self) -> &PlaybackState {
+        self.player
+            .as_ref()
+            .map_or(&self.fallback_state, |p| &p.state)
+    }
+
+    fn try_open_media(&mut self, ctx: &egui::Context, path: &Path, reset_retry: bool) {
+        if reset_retry {
+            self.hwdec_retried_for_current = false;
+        }
+        self.playback_error = None;
+
+        let Some(player) = self.player.as_mut() else {
+            self.playback_error = Some(
+                self.init_error
+                    .clone()
+                    .unwrap_or_else(|| "Playback backend is unavailable.".to_string()),
+            );
+            return;
+        };
+
+        match player.load_file(path) {
+            Ok(()) => {
+                self.ensure_player_window_size(ctx);
+                self.force_video_redraw();
+            }
+            Err(err) => {
+                self.handle_media_failure(ctx, Some(path), &err);
+            }
+        }
+    }
+
+    fn handle_media_failure(&mut self, ctx: &egui::Context, path_hint: Option<&Path>, err: &str) {
+        let current_path = path_hint
+            .map(Path::to_path_buf)
+            .or_else(|| self.playlist.current_item().map(|i| i.path.clone()));
+        let label = current_path
+            .as_ref()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("media");
+
+        diag::log("ERROR", &format!("Playback failed for '{label}': {err}"));
+
+        let has_rendered = self
+            .surface
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.has_rendered_frame()))
+            .unwrap_or(false);
+
+        if let (Some(player), Some(path)) = (self.player.as_mut(), current_path.as_ref())
+            && player.state.hwdec_enabled
+            && !self.hwdec_retried_for_current
+            && !has_rendered
+            && path.is_file()
+        {
+            self.hwdec_retried_for_current = true;
+            player.set_hwdec_enabled(false);
+            diag::log(
+                "WARN",
+                &format!(
+                    "Retrying '{}' in software decode mode after error: {err}",
+                    path.display()
+                ),
+            );
+            if player.load_file(path).is_ok() {
+                self.force_video_redraw();
+                self.show_osd("Hardware decode unavailable — switched to Software");
+                return;
+            }
+        }
+
+        self.consecutive_load_errors += 1;
+        if self.playlist.items.len() > 1
+            && self.consecutive_load_errors < self.playlist.items.len()
+            && self.playlist.has_next()
+        {
+            self.show_osd(format!("Skipped '{label}': {err}"));
+            self.play_next(ctx, false);
+            return;
+        }
+
+        if let Some(player) = self.player.as_mut() {
+            player.stop();
+        }
+        self.panel = OverlayPanel::None;
+        self.restore_welcome_window_size(ctx);
+        self.playback_error = Some(format!("Could not play '{label}': {err}"));
     }
 
     fn show_osd(&mut self, text: impl Into<String>) {
@@ -196,9 +332,7 @@ impl LwmpApp {
 
     fn load_playlist_current(&mut self, ctx: &egui::Context) {
         if let Some(item) = self.playlist.current_item().cloned() {
-            self.ensure_player_window_size(ctx);
-            self.player.load_file(&item.path);
-            self.force_video_redraw();
+            self.try_open_media(ctx, &item.path, true);
         }
     }
 
@@ -211,28 +345,30 @@ impl LwmpApp {
         }
         if let Some(item) = self.playlist.advance_next(from_eof).cloned() {
             if from_eof && self.playlist.loop_mode == crate::playlist::LoopMode::One {
-                self.player.seek_absolute(0.0);
-                self.player.set_paused(false);
+                if let Some(player) = self.player.as_mut() {
+                    player.seek_absolute(0.0);
+                    player.set_paused(false);
+                }
             } else {
-                self.ensure_player_window_size(ctx);
-                self.player.load_file(&item.path);
-                self.force_video_redraw();
+                self.try_open_media(ctx, &item.path, true);
             }
         }
     }
 
     fn play_prev(&mut self, ctx: &egui::Context) {
-        self.player.sync_position();
-        if self.player.state.position > 4.0 && !self.playlist.has_prev() {
-            self.player.seek_absolute(0.0);
-            return;
+        if let Some(player) = self.player.as_mut() {
+            player.sync_position();
+            if player.state.position > 4.0 && !self.playlist.has_prev() {
+                player.seek_absolute(0.0);
+                return;
+            }
         }
         if let Some(item) = self.playlist.step_prev().cloned() {
-            self.ensure_player_window_size(ctx);
-            self.player.load_file(&item.path);
-            self.force_video_redraw();
-        } else if self.player.state.has_file {
-            self.player.seek_absolute(0.0);
+            self.try_open_media(ctx, &item.path, true);
+        } else if let Some(player) = self.player.as_mut()
+            && player.state.has_file
+        {
+            player.seek_absolute(0.0);
         }
     }
 
@@ -261,21 +397,26 @@ impl LwmpApp {
     fn cycle_aspect_ratio(&mut self) {
         let idx = ASPECT_PRESETS
             .iter()
-            .position(|(val, _)| *val == self.player.state.aspect_override)
+            .position(|(val, _)| *val == self.state().aspect_override)
             .map(|i| (i + 1) % ASPECT_PRESETS.len())
             .unwrap_or(0);
         let (val, label) = ASPECT_PRESETS[idx];
-        self.player.set_aspect_override(val);
+        if let Some(player) = self.player.as_mut() {
+            player.set_aspect_override(val);
+        }
         self.show_osd(format!("Aspect Ratio: {label}"));
     }
 
     fn cycle_speed(&mut self) {
+        let cur = self.state().speed;
         let next = SPEED_PRESETS
             .iter()
             .copied()
-            .find(|&p| p > self.player.state.speed + 0.05)
+            .find(|&p| p > cur + 0.05)
             .unwrap_or(0.5);
-        self.player.set_speed(next);
+        if let Some(player) = self.player.as_mut() {
+            player.set_speed(next);
+        }
         self.show_osd(format!("Speed {}", format_speed(next)));
     }
 
@@ -295,6 +436,11 @@ impl LwmpApp {
     }
 
     fn handle_dropped_paths(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if self.player.is_none() {
+            self.playback_error =
+                Some("Cannot open dropped file because libmpv is not initialized.".to_string());
+            return;
+        }
         let mut media = Vec::new();
         let mut subs = Vec::new();
         let mut fallback_files = Vec::new();
@@ -306,14 +452,22 @@ impl LwmpApp {
                 media.push(p);
             } else if p.is_file() {
                 fallback_files.push(p);
+            } else if !p.exists() {
+                self.playback_error = Some(format!("File not found: {}", p.display()));
             }
         }
 
-        for sub in subs {
-            self.player.add_external_sub(&sub);
-            if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
-                self.show_osd(format!("Subtitle loaded: {name}"));
+        let mut last_sub_name = None;
+        if let Some(player) = self.player.as_mut() {
+            for sub in subs {
+                player.add_external_sub(&sub);
+                if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
+                    last_sub_name = Some(name.to_string());
+                }
             }
+        }
+        if let Some(name) = last_sub_name {
+            self.show_osd(format!("Subtitle loaded: {name}"));
         }
 
         let shift_held = ctx.input(|i| i.modifiers.shift);
@@ -321,13 +475,16 @@ impl LwmpApp {
         if media.is_empty() && !fallback_files.is_empty() {
             // Allow dragging any single unrecognized media file straight to libmpv
             let first = fallback_files[0].clone();
-            self.ensure_player_window_size(ctx);
+            self.consecutive_load_errors = 0;
             self.playlist.items.clear();
-            self.playlist.items.push(crate::playlist::PlaylistItem::from_path(first.clone()));
+            self.playlist
+                .items
+                .push(crate::playlist::PlaylistItem::from_path(first.clone()));
             self.playlist.select(0);
-            self.player.load_file(&first);
-            self.force_video_redraw();
-            if let Some(name) = first.file_name().and_then(|n| n.to_str()) {
+            self.try_open_media(ctx, &first, true);
+            if self.playback_error.is_none()
+                && let Some(name) = first.file_name().and_then(|n| n.to_str())
+            {
                 self.show_osd(format!("Playing: {name}"));
             }
             return;
@@ -337,16 +494,19 @@ impl LwmpApp {
             return;
         }
 
-        let queue_only = self.player.state.has_file && shift_held;
+        let queue_only = self.state().has_file && shift_held;
         if queue_only {
             if let Some(_idx) = self.playlist.add_paths(&media) {
                 self.show_osd(format!("Queued {} item(s)", media.len()));
             }
-        } else if let Some(first) = self.playlist.replace_with(&media).cloned() {
-            self.ensure_player_window_size(ctx);
-            self.player.load_file(&first.path);
-            self.force_video_redraw();
-            self.show_osd(format!("Playing: {}", first.title));
+        } else {
+            self.consecutive_load_errors = 0;
+            if let Some(first) = self.playlist.replace_with(&media).cloned() {
+                self.try_open_media(ctx, &first.path, true);
+                if self.playback_error.is_none() {
+                    self.show_osd(format!("Playing: {}", first.title));
+                }
+            }
         }
     }
 
@@ -366,38 +526,37 @@ impl LwmpApp {
         match res {
             DialogResult::Cancelled => {}
             DialogResult::MediaReplace(paths) => {
+                self.consecutive_load_errors = 0;
                 if let Some(item) = self.playlist.replace_with(&paths).cloned() {
-                    self.ensure_player_window_size(ctx);
-                    self.player.load_file(&item.path);
-                    self.force_video_redraw();
-                }
-            }
-            DialogResult::MediaAppend(paths) => {
-                let was_empty = !self.player.state.has_file;
-                if let Some(idx) = self.playlist.add_paths(&paths)
-                    && was_empty
-                {
-                    self.playlist.select(idx);
-                    self.load_playlist_current(ctx);
+                    self.try_open_media(ctx, &item.path, true);
+                } else {
+                    self.playback_error =
+                        Some("No supported media files were selected.".to_string());
                 }
             }
             DialogResult::Folder(dir) => {
-                let was_empty = !self.player.state.has_file;
-                if let Some(idx) = self.playlist.add_paths(&[dir])
-                    && was_empty
-                {
-                    self.playlist.select(idx);
-                    self.load_playlist_current(ctx);
+                let was_empty = !self.state().has_file;
+                if let Some(idx) = self.playlist.add_paths(&[dir]) {
+                    if was_empty {
+                        self.consecutive_load_errors = 0;
+                        self.playlist.select(idx);
+                        self.load_playlist_current(ctx);
+                    }
+                } else {
+                    self.playback_error =
+                        Some("No supported media files found in the selected folder.".to_string());
                 }
             }
             DialogResult::Subtitle(sub) => {
-                self.player.add_external_sub(&sub);
-                self.show_osd("External subtitle loaded");
+                if let Some(player) = self.player.as_mut() {
+                    player.add_external_sub(&sub);
+                    self.show_osd("External subtitle loaded");
+                }
             }
         }
     }
 
-    fn open_media_dialog(&mut self, ctx: &egui::Context, append: bool) {
+    fn open_media_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog_rx.is_some() {
             return;
         }
@@ -407,13 +566,7 @@ impl LwmpApp {
         std::thread::spawn(move || {
             let dialog = rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS);
             let msg = match dialog.pick_files() {
-                Some(files) if !files.is_empty() => {
-                    if append {
-                        DialogResult::MediaAppend(files)
-                    } else {
-                        DialogResult::MediaReplace(files)
-                    }
-                }
+                Some(files) if !files.is_empty() => DialogResult::MediaReplace(files),
                 _ => DialogResult::Cancelled,
             };
             let _ = tx.send(msg);
@@ -588,14 +741,20 @@ impl LwmpApp {
         }
 
         if play_pause && bare {
-            self.player.toggle_pause();
+            let mut osd_label = None;
+            if let Some(player) = self.player.as_mut() {
+                player.toggle_pause();
+                if player.state.has_file {
+                    osd_label = Some(if player.state.paused {
+                        "Paused"
+                    } else {
+                        "Playing"
+                    });
+                }
+            }
             self.last_pointer_activity = Instant::now();
-            if self.player.state.has_file {
-                self.show_osd(if self.player.state.paused {
-                    "Paused"
-                } else {
-                    "Playing"
-                });
+            if let Some(label) = osd_label {
+                self.show_osd(label);
             }
         }
         if left {
@@ -606,7 +765,9 @@ impl LwmpApp {
             } else {
                 -5.0
             };
-            self.player.seek_relative(delta);
+            if let Some(player) = self.player.as_mut() {
+                player.seek_relative(delta);
+            }
             self.show_osd(format!("{delta:+.0}s"));
         }
         if right {
@@ -617,47 +778,62 @@ impl LwmpApp {
             } else {
                 5.0
             };
-            self.player.seek_relative(delta);
+            if let Some(player) = self.player.as_mut() {
+                player.seek_relative(delta);
+            }
             self.show_osd(format!("{delta:+.0}s"));
         }
         if j_key && bare {
-            self.player.seek_relative(-10.0);
+            if let Some(player) = self.player.as_mut() {
+                player.seek_relative(-10.0);
+            }
             self.show_osd("-10s");
         }
         if l_key && bare {
-            self.player.seek_relative(10.0);
+            if let Some(player) = self.player.as_mut() {
+                player.seek_relative(10.0);
+            }
             self.show_osd("+10s");
         }
-        if home && bare && self.player.state.has_file {
-            self.player.seek_absolute(0.0);
+        if home && bare && self.state().has_file {
+            if let Some(player) = self.player.as_mut() {
+                player.seek_absolute(0.0);
+            }
             self.show_osd("Jump to 00:00");
         }
         for (digit, hit) in num_keys.into_iter().enumerate() {
-            if hit && bare && self.player.state.has_file && self.player.state.duration > 0.0 {
+            let st = self.state();
+            if hit && bare && st.has_file && st.duration > 0.0 {
                 let pct = digit as f64 * 0.1;
-                let target = self.player.state.duration * pct;
-                self.player.seek_absolute(target);
+                let target = st.duration * pct;
+                if let Some(player) = self.player.as_mut() {
+                    player.seek_absolute(target);
+                }
                 self.show_osd(format!("Jump {}% ({})", digit * 10, format_time(target)));
             }
         }
 
         if up && bare {
-            let v = (self.player.state.volume + 5.0).min(150.0);
-            self.player.set_volume(v);
+            let v = (self.state().volume + 5.0).min(150.0);
+            if let Some(player) = self.player.as_mut() {
+                player.set_volume(v);
+            }
             self.show_osd(format!("Volume {:.0}%", v));
         }
         if down && bare {
-            let v = (self.player.state.volume - 5.0).max(0.0);
-            self.player.set_volume(v);
+            let v = (self.state().volume - 5.0).max(0.0);
+            if let Some(player) = self.player.as_mut() {
+                player.set_volume(v);
+            }
             self.show_osd(format!("Volume {:.0}%", v));
         }
         if m_key && bare {
-            self.player.toggle_mute();
-            self.show_osd(if self.player.state.muted {
-                "Muted"
-            } else {
-                "Unmuted"
-            });
+            let mut now_muted = false;
+            if let Some(player) = self.player.as_mut() {
+                player.toggle_mute();
+                now_muted = player.state.muted;
+            }
+            self.show_osd(if now_muted { "Muted" } else { "Unmuted" });
         }
         if fullscreen && bare {
             self.toggle_fullscreen(ctx);
@@ -665,18 +841,24 @@ impl LwmpApp {
 
         if lbracket && bare {
             let step = if shift { 0.1 } else { 0.25 };
-            let sp = (self.player.state.speed - step).max(0.25);
-            self.player.set_speed(sp);
+            let sp = (self.state().speed - step).max(0.25);
+            if let Some(player) = self.player.as_mut() {
+                player.set_speed(sp);
+            }
             self.show_osd(format!("Speed {sp:.2}x"));
         }
         if rbracket && bare {
             let step = if shift { 0.1 } else { 0.25 };
-            let sp = (self.player.state.speed + step).min(4.0);
-            self.player.set_speed(sp);
+            let sp = (self.state().speed + step).min(4.0);
+            if let Some(player) = self.player.as_mut() {
+                player.set_speed(sp);
+            }
             self.show_osd(format!("Speed {sp:.2}x"));
         }
         if reset_speed && bare {
-            self.player.set_speed(1.0);
+            if let Some(player) = self.player.as_mut() {
+                player.set_speed(1.0);
+            }
             self.show_osd("Speed 1.00x");
         }
 
@@ -688,10 +870,12 @@ impl LwmpApp {
         }
         if r_key {
             if ctrl {
-                self.player.reset_video_eq();
-                self.player.set_aspect_override("-1");
-                self.player.set_speed(1.0);
-                self.player.set_video_rotate(0);
+                if let Some(player) = self.player.as_mut() {
+                    player.reset_video_eq();
+                    player.set_aspect_override("-1");
+                    player.set_speed(1.0);
+                    player.set_video_rotate(0);
+                }
                 self.show_osd("Reset Video, Aspect, Speed & Rotation");
             } else if bare {
                 self.playlist.loop_mode = self.playlist.loop_mode.next();
@@ -702,24 +886,30 @@ impl LwmpApp {
         if s_key {
             if ctrl && shift {
                 self.open_sub_dialog(ctx);
-            } else if bare && !shift {
-                let msg = self.player.cycle_sub_track();
+            } else if bare
+                && !shift
+                && let Some(player) = self.player.as_mut()
+            {
+                let msg = player.cycle_sub_track();
                 self.show_osd(msg);
             }
         }
         if v_key && bare {
-            self.player.toggle_sub_visibility();
-            let msg = if self.player.state.sub_visibility {
-                if let Some(t) = self
-                    .player
-                    .state
-                    .tracks
-                    .iter()
-                    .find(|t| t.kind == TrackKind::Sub && t.selected)
-                {
-                    format!("Subtitles: {}", t.display_name())
+            let msg = if let Some(player) = self.player.as_mut() {
+                player.toggle_sub_visibility();
+                if player.state.sub_visibility {
+                    if let Some(t) = player
+                        .state
+                        .tracks
+                        .iter()
+                        .find(|t| t.kind == TrackKind::Sub && t.selected)
+                    {
+                        format!("Subtitles: {}", t.display_name())
+                    } else {
+                        "Subtitles: On".to_string()
+                    }
                 } else {
-                    "Subtitles: On".to_string()
+                    "Subtitles: Off".to_string()
                 }
             } else {
                 "Subtitles: Off".to_string()
@@ -728,45 +918,62 @@ impl LwmpApp {
         }
         if z_key && bare {
             if shift {
-                self.player.set_sub_delay(0.0);
+                if let Some(player) = self.player.as_mut() {
+                    player.set_sub_delay(0.0);
+                }
                 self.show_osd("Subtitle Delay: 0.0s");
             } else {
-                let d = self.player.state.sub_delay - 0.1;
-                self.player.set_sub_delay(d);
+                let d = self.state().sub_delay - 0.1;
+                if let Some(player) = self.player.as_mut() {
+                    player.set_sub_delay(d);
+                }
                 self.show_osd(format!("Subtitle Delay: {d:+.1}s"));
             }
         }
         if x_key && bare {
-            let d = self.player.state.sub_delay + 0.1;
-            self.player.set_sub_delay(d);
+            let d = self.state().sub_delay + 0.1;
+            if let Some(player) = self.player.as_mut() {
+                player.set_sub_delay(d);
+            }
             self.show_osd(format!("Subtitle Delay: {d:+.1}s"));
         }
         if minus_key && bare {
             if shift {
-                self.player.set_audio_delay(0.0);
+                if let Some(player) = self.player.as_mut() {
+                    player.set_audio_delay(0.0);
+                }
                 self.show_osd("Audio Delay: 0.0s");
             } else {
-                let d = self.player.state.audio_delay - 0.1;
-                self.player.set_audio_delay(d);
+                let d = self.state().audio_delay - 0.1;
+                if let Some(player) = self.player.as_mut() {
+                    player.set_audio_delay(d);
+                }
                 self.show_osd(format!("Audio Delay: {d:+.1}s"));
             }
         }
         if plus_key && bare {
-            let d = self.player.state.audio_delay + 0.1;
-            self.player.set_audio_delay(d);
+            let d = self.state().audio_delay + 0.1;
+            if let Some(player) = self.player.as_mut() {
+                player.set_audio_delay(d);
+            }
             self.show_osd(format!("Audio Delay: {d:+.1}s"));
         }
-        if a_key && bare {
-            let msg = self.player.cycle_audio_track();
+        if a_key
+            && bare
+            && let Some(player) = self.player.as_mut()
+        {
+            let msg = player.cycle_audio_track();
             self.show_osd(msg);
         }
         if c_key && bare {
             self.cycle_aspect_ratio();
         }
         if b_key && bare {
-            let next = !self.player.state.hwdec_enabled;
-            self.player.set_hwdec_enabled(next);
-            self.player.refresh_stats();
+            let next = !self.state().hwdec_enabled;
+            if let Some(player) = self.player.as_mut() {
+                player.set_hwdec_enabled(next);
+                player.refresh_stats();
+            }
             self.show_osd(if next {
                 "Hardware Decoding: Auto"
             } else {
@@ -785,23 +992,29 @@ impl LwmpApp {
         if i_key && bare {
             self.show_stats_hud = !self.show_stats_hud;
             self.stats_toggled_this_frame = true;
-            if self.show_stats_hud {
-                self.player.refresh_stats();
+            if self.show_stats_hud
+                && let Some(player) = self.player.as_mut()
+            {
+                player.refresh_stats();
             }
         }
         if o_key {
             if ctrl && shift {
                 self.open_folder_dialog(ctx);
             } else if !alt {
-                self.open_media_dialog(ctx, false);
+                self.open_media_dialog(ctx);
             }
         }
-        if period && bare && self.player.state.has_file {
-            self.player.step_frame(true);
+        if period && bare && self.state().has_file {
+            if let Some(player) = self.player.as_mut() {
+                player.step_frame(true);
+            }
             self.show_osd("Frame +1");
         }
-        if comma && bare && self.player.state.has_file {
-            self.player.step_frame(false);
+        if comma && bare && self.state().has_file {
+            if let Some(player) = self.player.as_mut() {
+                player.step_frame(false);
+            }
             self.show_osd("Frame -1");
         }
     }
@@ -809,8 +1022,8 @@ impl LwmpApp {
     fn update_window_title(&self, ctx: &egui::Context) {
         let title = if let Some(item) = self.playlist.current_item() {
             item.title.clone()
-        } else if !self.player.state.stats.media_title.is_empty() {
-            self.player.state.stats.media_title.clone()
+        } else if !self.state().stats.media_title.is_empty() {
+            self.state().stats.media_title.clone()
         } else {
             "lwmp".to_string()
         };
@@ -823,8 +1036,12 @@ impl LwmpApp {
             .map(|i| i.title.clone())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                let mt = &self.player.state.stats.media_title;
-                if mt.is_empty() { None } else { Some(mt.clone()) }
+                let mt = &self.state().stats.media_title;
+                if mt.is_empty() {
+                    None
+                } else {
+                    Some(mt.clone())
+                }
             })
             .unwrap_or_else(|| "lwmp".to_string())
     }
@@ -865,6 +1082,7 @@ impl LwmpApp {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_glass_surface(
         &self,
         painter: &egui::Painter,
@@ -881,7 +1099,7 @@ impl LwmpApp {
                     .as_shape(rect, CornerRadius::same(radius.round() as u8)),
             );
         }
-        if self.player.state.has_file && !self.low_effects {
+        if self.state().has_file && !self.low_effects {
             painter.add(make_glass_backdrop_callback(
                 rect,
                 radius,
@@ -909,11 +1127,17 @@ impl LwmpApp {
 
         let drag_rect = Rect::from_min_max(
             pos2(canvas_rect.left() + 86.0, canvas_rect.top()),
-            pos2((canvas_rect.right() - 98.0).max(canvas_rect.left() + 96.0), canvas_rect.top() + 36.0),
+            pos2(
+                (canvas_rect.right() - 98.0).max(canvas_rect.left() + 96.0),
+                canvas_rect.top() + 36.0,
+            ),
         );
 
         let left_pill = if is_player_mode {
-            Rect::from_min_size(pos2(canvas_rect.left() + 16.0, top_y + 26.0), vec2(34.0, 34.0))
+            Rect::from_min_size(
+                pos2(canvas_rect.left() + 16.0, top_y + 26.0),
+                vec2(34.0, 34.0),
+            )
         } else {
             Rect::NOTHING
         };
@@ -936,8 +1160,7 @@ impl LwmpApp {
         anim_t: f32,
     ) -> bool {
         let alpha = if is_player_mode { anim_t } else { 1.0 };
-        let (drag_rect, left_pill, right_pill) =
-            Self::top_capsules(rect, is_player_mode, anim_t);
+        let (drag_rect, left_pill, right_pill) = Self::top_capsules(rect, is_player_mode, anim_t);
         let overlay_h = if is_player_mode { 84.0 } else { 42.0 };
         let top_rect = Rect::from_min_size(rect.min, vec2(rect.width(), overlay_h));
         let mut hovered = false;
@@ -992,75 +1215,80 @@ impl LwmpApp {
                         alpha,
                     );
                 }
-                ui.scope_builder(egui::UiBuilder::new().max_rect(right_pill.shrink2(vec2(6.0, 3.0))), |ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if is_player_mode {
-                            if self.panel != OverlayPanel::None {
-                                if icon_button(
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(right_pill.shrink2(vec2(6.0, 3.0))),
+                    |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if is_player_mode {
+                                if self.panel != OverlayPanel::None {
+                                    if icon_button(
+                                        ui,
+                                        &self.icons,
+                                        IconKind::Close,
+                                        26.0,
+                                        false,
+                                        pal.accent,
+                                        1.0,
+                                        "Close Panel (Esc)",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.panel = OverlayPanel::None;
+                                        self.panel_toggled_this_frame = true;
+                                    }
+                                } else if icon_button(
                                     ui,
                                     &self.icons,
-                                    IconKind::Close,
+                                    IconKind::QuickSettings,
                                     26.0,
                                     false,
                                     pal.accent,
                                     1.0,
-                                    "Close Panel (Esc)",
+                                    "Quick Settings (D / Tab)",
                                 )
                                 .clicked()
                                 {
-                                    self.panel = OverlayPanel::None;
-                                    self.panel_toggled_this_frame = true;
+                                    self.toggle_quick_settings(None);
+                                }
+
+                                if icon_button(
+                                    ui,
+                                    &self.icons,
+                                    IconKind::Info,
+                                    26.0,
+                                    self.show_stats_hud,
+                                    pal.accent,
+                                    1.0,
+                                    "Media Info (I)",
+                                )
+                                .clicked()
+                                {
+                                    self.show_stats_hud = !self.show_stats_hud;
+                                    self.stats_toggled_this_frame = true;
+                                    if self.show_stats_hud
+                                        && let Some(player) = self.player.as_mut()
+                                    {
+                                        player.refresh_stats();
+                                    }
                                 }
                             } else if icon_button(
                                 ui,
                                 &self.icons,
-                                IconKind::QuickSettings,
+                                IconKind::Keyboard,
                                 26.0,
-                                false,
+                                self.show_shortcuts,
                                 pal.accent,
                                 1.0,
-                                "Quick Settings (D / Tab)",
+                                "Keyboard Shortcuts (?)",
                             )
                             .clicked()
                             {
-                                self.toggle_quick_settings(None);
+                                self.show_shortcuts = !self.show_shortcuts;
                             }
-
-                            if icon_button(
-                                ui,
-                                &self.icons,
-                                IconKind::Info,
-                                26.0,
-                                self.show_stats_hud,
-                                pal.accent,
-                                1.0,
-                                "Media Info (I)",
-                            )
-                            .clicked()
-                            {
-                                self.show_stats_hud = !self.show_stats_hud;
-                                self.stats_toggled_this_frame = true;
-                                if self.show_stats_hud {
-                                    self.player.refresh_stats();
-                                }
-                            }
-                        } else if icon_button(
-                            ui,
-                            &self.icons,
-                            IconKind::Keyboard,
-                            26.0,
-                            self.show_shortcuts,
-                            pal.accent,
-                            1.0,
-                            "Keyboard Shortcuts (?)",
-                        )
-                        .clicked()
-                        {
-                            self.show_shortcuts = !self.show_shortcuts;
-                        }
-                    });
-                });
+                        });
+                    },
+                );
 
                 // Top-left: Glass box ONLY around "<" back button, followed by bare movie name (no details)
                 if is_player_mode {
@@ -1073,11 +1301,8 @@ impl LwmpApp {
                         pal,
                         alpha,
                     );
-                    let back_resp = ui.interact(
-                        left_pill,
-                        egui::Id::unique("top_back_btn"),
-                        Sense::click(),
-                    );
+                    let back_resp =
+                        ui.interact(left_pill, egui::Id::unique("top_back_btn"), Sense::click());
                     let back_hover = ctx.animate_bool_with_time(
                         egui::Id::unique("top_back_btn_hover"),
                         back_resp.hovered(),
@@ -1087,14 +1312,24 @@ impl LwmpApp {
                         ui.painter().circle_filled(
                             left_pill.center(),
                             15.5,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, (34.0 * back_hover) as u8),
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (34.0 * back_hover) as u8,
+                            ),
                         );
                         ui.painter().circle_stroke(
                             left_pill.center(),
                             15.5,
                             Stroke::new(
                                 1.0,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, (52.0 * back_hover) as u8),
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (52.0 * back_hover) as u8,
+                                ),
                             ),
                         );
                     }
@@ -1111,12 +1346,14 @@ impl LwmpApp {
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Back to Welcome (Right-click: Open File)");
                     if back_resp.clicked() {
-                        self.player.stop();
+                        if let Some(player) = self.player.as_mut() {
+                            player.stop();
+                        }
                         self.panel = OverlayPanel::None;
                         self.restore_welcome_window_size(ctx);
                     }
                     if back_resp.secondary_clicked() {
-                        self.open_media_dialog(ctx, false);
+                        self.open_media_dialog(ctx);
                     }
 
                     let title_w = (rect.width() - 240.0).max(120.0);
@@ -1234,7 +1471,7 @@ impl LwmpApp {
                             )
                             .clicked()
                             {
-                                self.open_media_dialog(ctx, false);
+                                self.open_media_dialog(ctx);
                             }
                             ui.add_space(7.0);
                             if welcome_action_row(
@@ -1263,29 +1500,97 @@ impl LwmpApp {
                                 self.show_shortcuts = true;
                             }
 
-                            ui.add_space(16.0);
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(10, 132, 255, 22))
-                                .stroke(Stroke::new(1.0, with_alpha(pal.accent, 0.45)))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::symmetric(12, 16))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new("Drop any video here to play")
-                                                .size(12.5)
-                                                .strong()
-                                                .color(pal.text_primary),
+                            if let Some(err) = self
+                                .init_error
+                                .clone()
+                                .or_else(|| self.playback_error.clone())
+                            {
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(255, 69, 58, 28))
+                                    .stroke(Stroke::new(1.0, with_alpha(pal.warning, 0.72)))
+                                    .corner_radius(CornerRadius::same(11))
+                                    .inner_margin(Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err)
+                                                    .size(11.0)
+                                                    .color(pal.text_primary),
+                                            )
+                                            .wrap(),
                                         );
-                                        ui.add_space(3.0);
-                                        ui.label(
-                                            RichText::new("Folders & subtitles also supported")
-                                                .size(10.5)
-                                                .color(pal.text_secondary),
-                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if glass_pill_button(
+                                                ui,
+                                                "welcome_copy_diag",
+                                                "Copy Diagnostics",
+                                                false,
+                                                pal,
+                                                22.0,
+                                                10.8,
+                                            )
+                                            .clicked()
+                                            {
+                                                ctx.copy_text(diag::recent_report());
+                                                self.show_osd("Diagnostics copied");
+                                            }
+                                            if self.init_error.is_some() {
+                                                if glass_pill_button(
+                                                    ui,
+                                                    "welcome_retry_init",
+                                                    "Retry",
+                                                    true,
+                                                    pal,
+                                                    22.0,
+                                                    10.8,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.retry_backend_init(ctx);
+                                                }
+                                            } else if glass_pill_button(
+                                                ui,
+                                                "welcome_dismiss_err",
+                                                "Dismiss",
+                                                false,
+                                                pal,
+                                                22.0,
+                                                10.8,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.playback_error = None;
+                                            }
+                                        });
                                     });
-                                });
+                            } else {
+                                ui.add_space(16.0);
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(10, 132, 255, 22))
+                                    .stroke(Stroke::new(1.0, with_alpha(pal.accent, 0.45)))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(12, 16))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("Drop any video here to play")
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(pal.text_primary),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.label(
+                                                RichText::new("Folders & subtitles also supported")
+                                                    .size(10.5)
+                                                    .color(pal.text_secondary),
+                                            );
+                                        });
+                                    });
+                            }
                         });
                     });
                 });
@@ -1341,8 +1646,11 @@ impl LwmpApp {
                         ui.set_width((bottom_rect.width() - 40.0).max(200.0));
 
                         // 1. Full-width glowing Apple Blue scrubber bar
-                        let duration = self.player.state.duration.max(0.0);
-                        let active_pos = self.pending_seek.unwrap_or(self.player.state.position);
+                        let (duration, cur_pos) = {
+                            let st = self.state();
+                            (st.duration.max(0.0), st.position)
+                        };
+                        let active_pos = self.pending_seek.unwrap_or(cur_pos);
                         let progress = if duration > 0.0 {
                             (active_pos / duration).clamp(0.0, 1.0) as f32
                         } else {
@@ -1402,10 +1710,9 @@ impl LwmpApp {
                                 let preview_sec = ratio as f64 * duration;
                                 let tip_text = format_time(preview_sec);
                                 let tip_pos = pos2(
-                                    pointer.x.clamp(
-                                        track_rect.left() + 28.0,
-                                        track_rect.right() - 28.0,
-                                    ),
+                                    pointer
+                                        .x
+                                        .clamp(track_rect.left() + 28.0, track_rect.right() - 28.0),
                                     track_rect.top() - 20.0,
                                 );
                                 let tip_rect = Rect::from_center_size(tip_pos, vec2(60.0, 22.0));
@@ -1438,8 +1745,9 @@ impl LwmpApp {
                             }
                             if (scrub_resp.drag_stopped() || scrub_resp.clicked())
                                 && let Some(target) = self.pending_seek.take()
+                                && let Some(player) = self.player.as_mut()
                             {
-                                self.player.seek_absolute(target);
+                                player.seek_absolute(target);
                             } else if !scrub_resp.dragged() && !scrub_resp.clicked() {
                                 self.pending_seek = None;
                             }
@@ -1458,10 +1766,8 @@ impl LwmpApp {
 
                         let multi = self.playlist.items.len() > 1;
                         let center_w = if multi { 206.0 } else { 142.0 };
-                        let center_rect = Rect::from_center_size(
-                            total_rect.center(),
-                            vec2(center_w, row_h),
-                        );
+                        let center_rect =
+                            Rect::from_center_size(total_rect.center(), vec2(center_w, row_h));
 
                         let left_w = (center_rect.left() - total_rect.left() - 8.0).max(40.0);
                         let left_rect = Rect::from_min_size(total_rect.min, vec2(left_w, row_h));
@@ -1482,7 +1788,11 @@ impl LwmpApp {
                                     self.cached_time_key = key;
                                     self.cached_time_text.clear();
                                     use std::fmt::Write;
-                                    let _ = write!(self.cached_time_text, "{} / ", format_time(active_pos));
+                                    let _ = write!(
+                                        self.cached_time_text,
+                                        "{} / ",
+                                        format_time(active_pos)
+                                    );
                                     if self.show_remaining_time && duration > 0.0 {
                                         let _ = write!(
                                             self.cached_time_text,
@@ -1560,20 +1870,17 @@ impl LwmpApp {
                                 )
                                 .clicked()
                                 {
-                                    self.player.seek_relative(-10.0);
+                                    if let Some(player) = self.player.as_mut() {
+                                        player.seek_relative(-10.0);
+                                    }
                                     self.show_osd("-10s");
                                 }
 
-                                if osc_play_button(
-                                    ui,
-                                    &self.icons,
-                                    self.player.state.paused,
-                                    34.0,
-                                    1.0,
-                                )
-                                .clicked()
+                                if osc_play_button(ui, &self.icons, self.state().paused, 34.0, 1.0)
+                                    .clicked()
+                                    && let Some(player) = self.player.as_mut()
                                 {
-                                    self.player.toggle_pause();
+                                    player.toggle_pause();
                                 }
 
                                 if icon_button(
@@ -1588,7 +1895,9 @@ impl LwmpApp {
                                 )
                                 .clicked()
                                 {
-                                    self.player.seek_relative(10.0);
+                                    if let Some(player) = self.player.as_mut() {
+                                        player.seek_relative(10.0);
+                                    }
                                     self.show_osd("+10s");
                                 }
 
@@ -1612,8 +1921,10 @@ impl LwmpApp {
 
                         let right_left = (center_rect.right() + 8.0).min(total_rect.right() - 40.0);
                         let right_w = (total_rect.right() - right_left).max(40.0);
-                        let right_rect =
-                            Rect::from_min_size(pos2(right_left, total_rect.top()), vec2(right_w, row_h));
+                        let right_rect = Rect::from_min_size(
+                            pos2(right_left, total_rect.top()),
+                            vec2(right_w, row_h),
+                        );
                         ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1671,15 +1982,19 @@ impl LwmpApp {
                                     self.toggle_always_on_top(ctx);
                                 }
 
-                                let speed_active = (self.player.state.speed - 1.0).abs() > 0.01;
-                                let speed_key = (self.player.state.speed * 100.0).round() as i64;
+                                let (speed_val, aspect_override) = {
+                                    let st = self.state();
+                                    (st.speed, st.aspect_override.clone())
+                                };
+                                let speed_active = (speed_val - 1.0).abs() > 0.01;
+                                let speed_key = (speed_val * 100.0).round() as i64;
                                 if self.cached_speed_key != speed_key {
                                     self.cached_speed_key = speed_key;
-                                    self.cached_speed_text = format_speed(self.player.state.speed);
+                                    self.cached_speed_text = format_speed(speed_val);
                                 }
-                                let aspect_active = self.player.state.aspect_override != "-1";
+                                let aspect_active = aspect_override != "-1";
                                 let aspect_text = aspect_button_label(
-                                    &self.player.state.aspect_override,
+                                    &aspect_override,
                                     right_rect.width() >= 310.0,
                                 );
 
@@ -1696,7 +2011,9 @@ impl LwmpApp {
                                 if speed_resp.clicked() {
                                     self.cycle_speed();
                                 } else if speed_resp.secondary_clicked() {
-                                    self.player.set_speed(1.0);
+                                    if let Some(player) = self.player.as_mut() {
+                                        player.set_speed(1.0);
+                                    }
                                     self.show_osd("Speed 1.0x");
                                 }
 
@@ -1713,7 +2030,9 @@ impl LwmpApp {
                                 if aspect_resp.clicked() {
                                     self.cycle_aspect_ratio();
                                 } else if aspect_resp.secondary_clicked() {
-                                    self.player.set_aspect_override("-1");
+                                    if let Some(player) = self.player.as_mut() {
+                                        player.set_aspect_override("-1");
+                                    }
                                     self.show_osd("Aspect Ratio: Auto");
                                 }
 
@@ -1733,17 +2052,23 @@ impl LwmpApp {
                                     0.14,
                                 );
                                 let bar_h = egui::lerp(3.5..=5.0, vol_hover);
-                                let v_bar =
-                                    Rect::from_center_size(vol_rect.center(), vec2(slider_w, bar_h));
+                                let v_bar = Rect::from_center_size(
+                                    vol_rect.center(),
+                                    vec2(slider_w, bar_h),
+                                );
                                 ui.painter().rect_filled(
                                     v_bar,
                                     bar_h * 0.5,
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 44),
                                 );
-                                let v_ratio = if self.player.state.muted {
+                                let (cur_muted, cur_vol) = {
+                                    let st = self.state();
+                                    (st.muted, st.volume)
+                                };
+                                let v_ratio = if cur_muted {
                                     0.0
                                 } else {
-                                    (self.player.state.volume / 100.0).clamp(0.0, 1.0) as f32
+                                    (cur_vol / 100.0).clamp(0.0, 1.0) as f32
                                 };
                                 let fill_w = v_bar.width() * v_ratio;
                                 if fill_w > 0.0 {
@@ -1768,43 +2093,44 @@ impl LwmpApp {
 
                                 if (vol_resp.dragged() || vol_resp.clicked())
                                     && let Some(pos) = vol_resp.interact_pointer_pos()
+                                    && let Some(player) = self.player.as_mut()
                                 {
-                                    let r = ((pos.x - v_bar.left()) / v_bar.width()).clamp(0.0, 1.0);
-                                    if self.player.state.muted {
-                                        self.player.toggle_mute();
+                                    let r =
+                                        ((pos.x - v_bar.left()) / v_bar.width()).clamp(0.0, 1.0);
+                                    if player.state.muted {
+                                        player.toggle_mute();
                                     }
-                                    self.player.set_volume(r as f64 * 100.0);
+                                    player.set_volume(r as f64 * 100.0);
                                 }
-                                vol_resp.on_hover_text(format!(
-                                    "Volume {:.0}%",
-                                    self.player.state.volume
-                                ));
+                                vol_resp.on_hover_text(format!("Volume {:.0}%", cur_vol));
 
-                                let vol_icon =
-                                    if self.player.state.muted || self.player.state.volume <= 0.1 {
-                                        IconKind::Muted
-                                    } else {
-                                        IconKind::Volume
-                                    };
+                                let vol_icon = if cur_muted || cur_vol <= 0.1 {
+                                    IconKind::Muted
+                                } else {
+                                    IconKind::Volume
+                                };
                                 if icon_button(
                                     ui,
                                     &self.icons,
                                     vol_icon,
                                     26.0,
-                                    self.player.state.muted,
+                                    cur_muted,
                                     pal.accent,
                                     1.0,
                                     "Mute (M)",
                                 )
                                 .clicked()
+                                    && let Some(player) = self.player.as_mut()
                                 {
-                                    self.player.toggle_mute();
+                                    player.toggle_mute();
                                 }
                             });
                         });
                     });
 
-                hovered = ctx.pointer_hover_pos().is_some_and(|p| bottom_rect.contains(p));
+                hovered = ctx
+                    .pointer_hover_pos()
+                    .is_some_and(|p| bottom_rect.contains(p));
             });
 
         hovered
@@ -1819,7 +2145,10 @@ impl LwmpApp {
         let max_h = (canvas_rect.height() - 166.0).clamp(220.0, target_h);
         let slide_y = -10.0 * (1.0 - anim_t);
         Rect::from_min_size(
-            pos2(canvas_rect.right() - w - 16.0, canvas_rect.top() + 52.0 + slide_y),
+            pos2(
+                canvas_rect.right() - w - 16.0,
+                canvas_rect.top() + 52.0 + slide_y,
+            ),
             vec2(w, max_h),
         )
     }
@@ -1876,7 +2205,9 @@ impl LwmpApp {
                     })
                     .response;
                 hovered = resp.hovered()
-                    || ctx.pointer_hover_pos().is_some_and(|p| pop_rect.contains(p));
+                    || ctx
+                        .pointer_hover_pos()
+                        .is_some_and(|p| pop_rect.contains(p));
             });
 
         hovered
@@ -1895,11 +2226,8 @@ impl LwmpApp {
             QuickTab::Audio => 1.0,
             QuickTab::Subtitles => 2.0,
         };
-        let anim_idx = ctx.animate_value_with_time(
-            egui::Id::unique("quick_tab_slide"),
-            target_idx,
-            0.18,
-        );
+        let anim_idx =
+            ctx.animate_value_with_time(egui::Id::unique("quick_tab_slide"), target_idx, 0.18);
 
         let seg_w = ui.available_width();
         let (seg_rect, _) = ui.allocate_exact_size(vec2(seg_w, 30.0), Sense::hover());
@@ -1934,11 +2262,7 @@ impl LwmpApp {
                 vec2(tab_w, inner_seg.height()),
             );
             let resp = ui
-                .interact(
-                    r,
-                    egui::Id::unique(("quick_tab_btn", i)),
-                    Sense::click(),
-                )
+                .interact(r, egui::Id::unique(("quick_tab_btn", i)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let selected = active_tab == tab;
             let hover_t = ctx.animate_bool_with_time(
@@ -1974,10 +2298,9 @@ impl LwmpApp {
 
         ui.add_space(10.0);
 
-        if self.player.state.has_file {
+        if self.state().has_file {
             let preview_w = ui.available_width();
-            let (preview_rect, _) =
-                ui.allocate_exact_size(vec2(preview_w, 108.0), Sense::hover());
+            let (preview_rect, _) = ui.allocate_exact_size(vec2(preview_w, 108.0), Sense::hover());
             if !self.low_effects {
                 ui.painter().add(make_video_thumb_callback(
                     preview_rect,
@@ -2011,7 +2334,7 @@ impl LwmpApp {
     }
 
     fn render_quick_video(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: Palette) {
-        let mut hwdec = self.player.state.hwdec_enabled;
+        let mut hwdec = self.state().hwdec_enabled;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Hardware Decode")
@@ -2019,9 +2342,11 @@ impl LwmpApp {
                     .color(pal.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if toggle_switch(ui, "hwdec_switch", &mut hwdec, pal).changed() {
-                    self.player.set_hwdec_enabled(hwdec);
-                    self.player.refresh_stats();
+                if toggle_switch(ui, "hwdec_switch", &mut hwdec, pal).changed()
+                    && let Some(player) = self.player.as_mut()
+                {
+                    player.set_hwdec_enabled(hwdec);
+                    player.refresh_stats();
                 }
             });
         });
@@ -2052,16 +2377,17 @@ impl LwmpApp {
                     .color(pal.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let aspect_override = self.state().aspect_override.clone();
                 let cur_label = ASPECT_PRESETS
                     .iter()
-                    .find(|(v, _)| *v == self.player.state.aspect_override)
+                    .find(|(v, _)| *v == aspect_override)
                     .map(|(_, l)| *l)
                     .unwrap_or("Auto");
                 if glass_pill_button(
                     ui,
                     "quick_aspect_btn",
                     &format!("{cur_label}  ›"),
-                    self.player.state.aspect_override != "-1",
+                    aspect_override != "-1",
                     pal,
                     22.0,
                     11.5,
@@ -2078,11 +2404,12 @@ impl LwmpApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Speed").size(12.5).color(pal.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let speed_active = (self.player.state.speed - 1.0).abs() > 0.01;
+                let cur_speed = self.state().speed;
+                let speed_active = (cur_speed - 1.0).abs() > 0.01;
                 let resp = glass_pill_button(
                     ui,
                     "quick_speed_btn",
-                    &format!("{}  ›", format_speed(self.player.state.speed)),
+                    &format!("{}  ›", format_speed(cur_speed)),
                     speed_active,
                     pal,
                     22.0,
@@ -2092,18 +2419,21 @@ impl LwmpApp {
                 if resp.clicked() {
                     self.cycle_speed();
                 }
-                if resp.secondary_clicked() {
-                    self.player.set_speed(1.0);
+                if resp.secondary_clicked()
+                    && let Some(player) = self.player.as_mut()
+                {
+                    player.set_speed(1.0);
                 }
             });
         });
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let label = if self.player.state.video_rotate == 0 {
+            let cur_rot = self.state().video_rotate;
+            let label = if cur_rot == 0 {
                 "Rotate".to_string()
             } else {
-                format!("Rotate ({}°)", self.player.state.video_rotate)
+                format!("Rotate ({cur_rot}°)")
             };
             ui.label(RichText::new(label).size(12.5).color(pal.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2118,9 +2448,11 @@ impl LwmpApp {
                     "Rotate 90° CW",
                 )
                 .clicked()
+                    && let Some(player) = self.player.as_mut()
                 {
-                    self.player.rotate_video(90);
-                    self.show_osd(format!("Rotate {}°", self.player.state.video_rotate));
+                    player.rotate_video(90);
+                    let rot = player.state.video_rotate;
+                    self.show_osd(format!("Rotate {rot}°"));
                 }
                 if icon_button(
                     ui,
@@ -2133,9 +2465,11 @@ impl LwmpApp {
                     "Rotate 90° CCW",
                 )
                 .clicked()
+                    && let Some(player) = self.player.as_mut()
                 {
-                    self.player.rotate_video(-90);
-                    self.show_osd(format!("Rotate {}°", self.player.state.video_rotate));
+                    player.rotate_video(-90);
+                    let rot = player.state.video_rotate;
+                    self.show_osd(format!("Rotate {rot}°"));
                 }
             });
         });
@@ -2148,27 +2482,36 @@ impl LwmpApp {
             section_header(ui, pal, "EQUALIZER");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if glass_pill_button(ui, "eq_reset_btn", "Reset", false, pal, 20.0, 11.0).clicked()
+                    && let Some(player) = self.player.as_mut()
                 {
-                    self.player.reset_video_eq();
+                    player.reset_video_eq();
                 }
             });
         });
         ui.add_space(4.0);
-        let mut br = self.player.state.brightness;
-        if eq_slider(ui, pal, "Brightness", &mut br) {
-            self.player.set_brightness(br.round());
+        let (mut br, mut ct, mut sat, mut gm) = {
+            let st = self.state();
+            (st.brightness, st.contrast, st.saturation, st.gamma)
+        };
+        if eq_slider(ui, pal, "Brightness", &mut br)
+            && let Some(player) = self.player.as_mut()
+        {
+            player.set_brightness(br.round());
         }
-        let mut ct = self.player.state.contrast;
-        if eq_slider(ui, pal, "Contrast", &mut ct) {
-            self.player.set_contrast(ct.round());
+        if eq_slider(ui, pal, "Contrast", &mut ct)
+            && let Some(player) = self.player.as_mut()
+        {
+            player.set_contrast(ct.round());
         }
-        let mut sat = self.player.state.saturation;
-        if eq_slider(ui, pal, "Saturation", &mut sat) {
-            self.player.set_saturation(sat.round());
+        if eq_slider(ui, pal, "Saturation", &mut sat)
+            && let Some(player) = self.player.as_mut()
+        {
+            player.set_saturation(sat.round());
         }
-        let mut gm = self.player.state.gamma;
-        if eq_slider(ui, pal, "Gamma", &mut gm) {
-            self.player.set_gamma(gm.round());
+        if eq_slider(ui, pal, "Gamma", &mut gm)
+            && let Some(player) = self.player.as_mut()
+        {
+            player.set_gamma(gm.round());
         }
 
         ui.add_space(6.0);
@@ -2187,49 +2530,63 @@ impl LwmpApp {
     fn render_quick_audio(&mut self, ui: &mut Ui, pal: Palette) {
         section_header(ui, pal, "AUDIO DELAY");
         ui.add_space(4.0);
+        let audio_delay = self.state().audio_delay;
         ui.horizontal(|ui| {
-            if glass_pill_button(ui, "audio_delay_minus", "-0.1s", false, pal, 22.0, 11.2)
-                .clicked()
+            if glass_pill_button(ui, "audio_delay_minus", "-0.1s", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
             {
-                self.player
-                    .set_audio_delay(self.player.state.audio_delay - 0.1);
+                player.set_audio_delay(audio_delay - 0.1);
             }
             ui.label(
-                RichText::new(format!("{:+.1}s", self.player.state.audio_delay))
+                RichText::new(format!("{audio_delay:+.1}s"))
                     .size(12.0)
                     .monospace()
                     .color(pal.text_primary),
             );
             if glass_pill_button(ui, "audio_delay_plus", "+0.1s", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
             {
-                self.player
-                    .set_audio_delay(self.player.state.audio_delay + 0.1);
+                player.set_audio_delay(audio_delay + 0.1);
             }
-            if glass_pill_button(ui, "audio_delay_reset", "Reset", false, pal, 22.0, 11.2)
-                .clicked()
+            if glass_pill_button(ui, "audio_delay_reset", "Reset", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
             {
-                self.player.set_audio_delay(0.0);
+                player.set_audio_delay(0.0);
             }
         });
 
         ui.add_space(10.0);
         section_header(ui, pal, "AUDIO TRACK");
         ui.add_space(4.0);
-        if !self.player.state.has_file {
-            ui.label(RichText::new("No media loaded").size(12.0).color(pal.text_muted));
+        let Some(player) = self.player.as_mut() else {
+            ui.label(
+                RichText::new("No media loaded")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+            return;
+        };
+        if !player.state.has_file {
+            ui.label(
+                RichText::new("No media loaded")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
             return;
         }
-        let has_audio = self
-            .player
+        let has_audio = player
             .state
             .tracks
             .iter()
             .any(|t| t.kind == TrackKind::Audio);
         if !has_audio {
-            ui.label(RichText::new("No audio tracks").size(12.0).color(pal.text_muted));
+            ui.label(
+                RichText::new("No audio tracks")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
         } else {
-            let any_audio = self
-                .player
+            let any_audio = player
                 .state
                 .tracks
                 .iter()
@@ -2238,8 +2595,7 @@ impl LwmpApp {
             if track_row(ui, pal, "Mute / No Audio", !any_audio).clicked() {
                 next_track = Some(None);
             }
-            for track in self
-                .player
+            for track in player
                 .state
                 .tracks
                 .iter()
@@ -2250,7 +2606,7 @@ impl LwmpApp {
                 }
             }
             if let Some(choice) = next_track {
-                self.player.set_audio_track(choice);
+                player.set_audio_track(choice);
             }
         }
     }
@@ -2263,9 +2619,11 @@ impl LwmpApp {
                     .color(pal.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut sub_vis = self.player.state.sub_visibility;
-                if toggle_switch(ui, "sub_vis_switch", &mut sub_vis, pal).changed() {
-                    self.player.toggle_sub_visibility();
+                let mut sub_vis = self.state().sub_visibility;
+                if toggle_switch(ui, "sub_vis_switch", &mut sub_vis, pal).changed()
+                    && let Some(player) = self.player.as_mut()
+                {
+                    player.toggle_sub_visibility();
                 }
             });
         });
@@ -2273,41 +2631,55 @@ impl LwmpApp {
         ui.add_space(8.0);
         section_header(ui, pal, "DELAY & SCALE");
         ui.add_space(4.0);
+        let (sub_delay, sub_scale) = {
+            let st = self.state();
+            (st.sub_delay, st.sub_scale)
+        };
         ui.horizontal(|ui| {
             if glass_pill_button(ui, "sub_delay_minus", "-0.1s", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
             {
-                self.player.set_sub_delay(self.player.state.sub_delay - 0.1);
+                player.set_sub_delay(sub_delay - 0.1);
             }
             ui.label(
-                RichText::new(format!("{:+.1}s", self.player.state.sub_delay))
+                RichText::new(format!("{sub_delay:+.1}s"))
                     .size(12.0)
                     .monospace()
                     .color(pal.text_primary),
             );
-            if glass_pill_button(ui, "sub_delay_plus", "+0.1s", false, pal, 22.0, 11.2).clicked() {
-                self.player.set_sub_delay(self.player.state.sub_delay + 0.1);
+            if glass_pill_button(ui, "sub_delay_plus", "+0.1s", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
+            {
+                player.set_sub_delay(sub_delay + 0.1);
             }
-            if glass_pill_button(ui, "sub_delay_zero", "0", false, pal, 22.0, 11.2).clicked() {
-                self.player.set_sub_delay(0.0);
+            if glass_pill_button(ui, "sub_delay_zero", "0", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
+            {
+                player.set_sub_delay(0.0);
             }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if glass_pill_button(ui, "sub_scale_minus", "-", false, pal, 22.0, 11.5).clicked() {
-                self.player.set_sub_scale(self.player.state.sub_scale - 0.1);
+            if glass_pill_button(ui, "sub_scale_minus", "-", false, pal, 22.0, 11.5).clicked()
+                && let Some(player) = self.player.as_mut()
+            {
+                player.set_sub_scale(sub_scale - 0.1);
             }
             ui.label(
-                RichText::new(format!("{:.1}x", self.player.state.sub_scale))
+                RichText::new(format!("{sub_scale:.1}x"))
                     .size(12.0)
                     .monospace()
                     .color(pal.text_primary),
             );
-            if glass_pill_button(ui, "sub_scale_plus", "+", false, pal, 22.0, 11.5).clicked() {
-                self.player.set_sub_scale(self.player.state.sub_scale + 0.1);
+            if glass_pill_button(ui, "sub_scale_plus", "+", false, pal, 22.0, 11.5).clicked()
+                && let Some(player) = self.player.as_mut()
+            {
+                player.set_sub_scale(sub_scale + 0.1);
             }
             if glass_pill_button(ui, "sub_scale_reset", "1.0x", false, pal, 22.0, 11.2).clicked()
+                && let Some(player) = self.player.as_mut()
             {
-                self.player.set_sub_scale(1.0);
+                player.set_sub_scale(1.0);
             }
         });
 
@@ -2315,30 +2687,33 @@ impl LwmpApp {
         ui.horizontal(|ui| {
             section_header(ui, pal, "TRACKS");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if glass_pill_button(
-                    ui,
-                    "sub_ext_btn",
-                    "+ External…",
-                    false,
-                    pal,
-                    22.0,
-                    11.2,
-                )
-                .clicked()
+                if glass_pill_button(ui, "sub_ext_btn", "+ External…", false, pal, 22.0, 11.2)
+                    .clicked()
                 {
                     self.open_sub_dialog(ctx);
                 }
             });
         });
         ui.add_space(4.0);
-        if !self.player.state.has_file {
-            ui.label(RichText::new("No media loaded").size(12.0).color(pal.text_muted));
+        let Some(player) = self.player.as_mut() else {
+            ui.label(
+                RichText::new("No media loaded")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
+            return;
+        };
+        if !player.state.has_file {
+            ui.label(
+                RichText::new("No media loaded")
+                    .size(12.0)
+                    .color(pal.text_muted),
+            );
             return;
         }
-        let sub_vis = self.player.state.sub_visibility;
+        let sub_vis = player.state.sub_visibility;
         let any_sub = sub_vis
-            && self
-                .player
+            && player
                 .state
                 .tracks
                 .iter()
@@ -2347,33 +2722,28 @@ impl LwmpApp {
         if track_row(ui, pal, "Off", !any_sub).clicked() {
             next_sub = Some(None);
         }
-        for track in self
-            .player
+        for track in player
             .state
             .tracks
             .iter()
             .filter(|t| t.kind == TrackKind::Sub)
         {
-            if track_row(
-                ui,
-                pal,
-                &track.display_name(),
-                track.selected && sub_vis,
-            )
-            .clicked()
-            {
+            if track_row(ui, pal, &track.display_name(), track.selected && sub_vis).clicked() {
                 next_sub = Some(Some(track.id));
             }
         }
         if let Some(choice) = next_sub {
-            self.player.set_sub_track(choice);
+            player.set_sub_track(choice);
         }
     }
 
     fn stats_hud_rect(canvas_rect: Rect, anim_t: f32) -> Rect {
         let slide_y = -8.0 * (1.0 - anim_t);
         Rect::from_min_size(
-            pos2(canvas_rect.left() + 16.0, canvas_rect.top() + 88.0 + slide_y),
+            pos2(
+                canvas_rect.left() + 16.0,
+                canvas_rect.top() + 88.0 + slide_y,
+            ),
             vec2(278.0, 214.0),
         )
     }
@@ -2382,7 +2752,7 @@ impl LwmpApp {
         if anim_t <= 0.01 {
             return;
         }
-        let s = &self.player.state.stats;
+        let s = &self.state().stats;
         let info_rect = Self::stats_hud_rect(canvas_rect, anim_t);
         egui::Area::new(egui::Id::unique("iina_media_info"))
             .order(egui::Order::Foreground)
@@ -2446,12 +2816,7 @@ impl LwmpApp {
                                 info_row(ui, pal, "Decoder", hw);
                                 info_row(ui, pal, "Audio", str_or_dash(&s.audio_codec));
                                 info_row(ui, pal, "Dropped", &s.dropped_frames.to_string());
-                                info_row(
-                                    ui,
-                                    pal,
-                                    "A/V Sync",
-                                    &format!("{:+.1} ms", s.av_sync_ms),
-                                );
+                                info_row(ui, pal, "A/V Sync", &format!("{:+.1} ms", s.av_sync_ms));
                             });
                     });
             });
@@ -2477,7 +2842,10 @@ impl LwmpApp {
         let osd_size = vec2(approx_w, 34.0);
         let slide_y = 8.0 * (1.0 - osd_ease);
         let osd_rect = Rect::from_center_size(
-            pos2(canvas_rect.center().x, canvas_rect.bottom() - 122.0 + slide_y),
+            pos2(
+                canvas_rect.center().x,
+                canvas_rect.bottom() - 122.0 + slide_y,
+            ),
             osd_size,
         );
 
@@ -2589,6 +2957,21 @@ impl LwmpApp {
                                 {
                                     self.show_shortcuts = false;
                                 }
+                                if glass_pill_button(
+                                    ui,
+                                    "shortcuts_copy_diag",
+                                    "Copy Diagnostics",
+                                    false,
+                                    pal,
+                                    22.0,
+                                    10.8,
+                                )
+                                .on_hover_text("Copy local diagnostic log for troubleshooting")
+                                .clicked()
+                                {
+                                    ctx.copy_text(diag::recent_report());
+                                    self.show_osd("Diagnostics copied");
+                                }
                             });
                         });
                         ui.add_space(10.0);
@@ -2673,10 +3056,15 @@ impl eframe::App for LwmpApp {
         if !self.pending_initial_paths.is_empty() {
             if self.startup_frames >= 2 {
                 let paths = std::mem::take(&mut self.pending_initial_paths);
+                self.consecutive_load_errors = 0;
                 if let Some(first) = self.playlist.replace_with(&paths).cloned() {
-                    self.ensure_player_window_size(&ctx);
-                    self.player.load_file(&first.path);
-                    self.force_video_redraw();
+                    self.try_open_media(&ctx, &first.path, true);
+                } else {
+                    self.restore_welcome_window_size(&ctx);
+                    self.playback_error = Some(format!(
+                        "No supported readable media found in {} path(s).",
+                        paths.len()
+                    ));
                 }
             } else {
                 self.startup_frames += 1;
@@ -2685,25 +3073,34 @@ impl eframe::App for LwmpApp {
         }
         self.poll_dialog(&ctx);
 
-        for ev in self.player.poll_events() {
+        let events = self
+            .player
+            .as_mut()
+            .map(MpvPlayer::poll_events)
+            .unwrap_or_default();
+        for ev in events {
             match ev {
                 PlayerEvent::FileLoaded => {
+                    self.consecutive_load_errors = 0;
+                    self.playback_error = None;
                     self.update_window_title(&ctx);
                 }
                 PlayerEvent::EndOfFile => {
                     self.play_next(&ctx, true);
                 }
                 PlayerEvent::Error(err) => {
-                    self.show_osd(format!("Playback error: {err}"));
+                    self.handle_media_failure(&ctx, None, &err);
                 }
             }
         }
 
         if self.show_stats_hud
-            && self.player.state.has_file
+            && self.state().has_file
             && self.last_stats_refresh.elapsed() >= Duration::from_millis(750)
         {
-            self.player.refresh_stats();
+            if let Some(player) = self.player.as_mut() {
+                player.refresh_stats();
+            }
             self.last_stats_refresh = Instant::now();
         }
 
@@ -2741,9 +3138,13 @@ impl eframe::App for LwmpApp {
             ctx.animate_bool_with_time(egui::Id::unique("apple_popover_anim"), panel_open, 0.20);
         let panel_ease = ease_out_cubic(panel_anim);
 
+        let (has_file, is_paused) = {
+            let st = self.state();
+            (st.has_file, st.paused)
+        };
         let idle_elapsed = self.last_pointer_activity.elapsed();
-        let hud_visible = !self.player.state.has_file
-            || self.player.state.paused
+        let hud_visible = !has_file
+            || is_paused
             || panel_open
             || self.show_shortcuts
             || idle_elapsed < Duration::from_millis(2400);
@@ -2753,10 +3154,12 @@ impl eframe::App for LwmpApp {
         let hud_ease = ease_out_cubic(hud_anim);
 
         if (hud_ease > 0.01 || self.pending_seek.is_some())
-            && self.player.state.has_file
+            && has_file
             && self.last_pos_refresh.elapsed() >= Duration::from_millis(120)
         {
-            self.player.sync_position();
+            if let Some(player) = self.player.as_mut() {
+                player.sync_position();
+            }
             self.last_pos_refresh = Instant::now();
         }
 
@@ -2767,7 +3170,7 @@ impl eframe::App for LwmpApp {
         );
         let shortcuts_ease = ease_out_cubic(shortcuts_anim);
 
-        let stats_open = self.show_stats_hud && self.player.state.has_file;
+        let stats_open = self.show_stats_hud && has_file;
         let stats_anim =
             ctx.animate_bool_with_time(egui::Id::unique("iina_stats_anim"), stats_open, 0.18);
         let stats_ease = ease_out_cubic(stats_anim);
@@ -2789,10 +3192,10 @@ impl eframe::App for LwmpApp {
         }
 
         let panel_open_before = self.panel != OverlayPanel::None;
-        let stats_open_before = self.show_stats_hud && self.player.state.has_file;
+        let stats_open_before = self.show_stats_hud && has_file;
 
         let central_resp = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(if self.player.state.has_file {
+            .frame(egui::Frame::NONE.fill(if has_file {
                 pal.bg_canvas
             } else {
                 pal.bg_welcome
@@ -2800,25 +3203,13 @@ impl eframe::App for LwmpApp {
             .show(ui, |ui| {
                 let canvas_rect = ui.available_rect_before_wrap();
 
-                if let Some(err) = &self.init_error {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(format!("OpenGL Renderer Error: {err}"))
-                                .color(pal.warning),
-                        );
-                    });
-                    return canvas_rect;
-                }
-
-                if self.player.state.has_file {
+                if has_file && self.init_error.is_none() {
                     ui.painter()
                         .add(make_paint_callback(canvas_rect, Arc::clone(&self.surface)));
 
                     if hud_ease > 0.01 {
-                        let top_vignette = Rect::from_min_size(
-                            canvas_rect.min,
-                            vec2(canvas_rect.width(), 96.0),
-                        );
+                        let top_vignette =
+                            Rect::from_min_size(canvas_rect.min, vec2(canvas_rect.width(), 96.0));
                         paint_vertical_gradient(
                             ui.painter(),
                             top_vignette,
@@ -2856,7 +3247,8 @@ impl eframe::App for LwmpApp {
                             && (drag_rect.contains(p)
                                 || left_pill.contains(p)
                                 || right_pill.contains(p)
-                                || p.y <= canvas_rect.top() + 36.0 && p.x <= canvas_rect.left() + 88.0);
+                                || p.y <= canvas_rect.top() + 36.0
+                                    && p.x <= canvas_rect.left() + 88.0);
                         let in_bottom = hud_ease > 0.05 && osc_rect.contains(p);
                         let in_pop = panel_ease > 0.05
                             && Self::popover_rect_for(canvas_rect, active_panel, panel_ease)
@@ -2872,15 +3264,17 @@ impl eframe::App for LwmpApp {
                         && !over_hud
                         && !panel_open_before
                         && !stats_open_before
+                        && let Some(player) = self.player.as_mut()
                     {
-                        self.player.toggle_pause();
+                        player.toggle_pause();
                     }
 
                     if interact.hovered() && scroll_y.abs() > 1.0 && !ctx.egui_wants_pointer_input()
                     {
-                        let v = (self.player.state.volume + (scroll_y as f64) * 0.15)
-                            .clamp(0.0, 150.0);
-                        self.player.set_volume(v);
+                        let v = (self.state().volume + (scroll_y as f64) * 0.15).clamp(0.0, 150.0);
+                        if let Some(player) = self.player.as_mut() {
+                            player.set_volume(v);
+                        }
                         self.show_osd(format!("Volume {:.0}%", v));
                     }
                 } else {
@@ -2893,15 +3287,11 @@ impl eframe::App for LwmpApp {
         let canvas_rect = central_resp.inner;
 
         let mut any_hud_hovered = false;
-        if !self.player.state.has_file || hud_ease > 0.01 {
-            let top_hovered = self.render_top_overlay(
-                &ctx,
-                canvas_rect,
-                pal,
-                self.player.state.has_file,
-                hud_ease,
-            );
-            let bot_hovered = if self.player.state.has_file {
+        let player_ui_mode = has_file && self.init_error.is_none();
+        if !player_ui_mode || hud_ease > 0.01 {
+            let top_hovered =
+                self.render_top_overlay(&ctx, canvas_rect, pal, player_ui_mode, hud_ease);
+            let bot_hovered = if player_ui_mode {
                 self.render_bottom_controls(&ctx, canvas_rect, pal, hud_ease)
             } else {
                 false
@@ -2909,18 +3299,14 @@ impl eframe::App for LwmpApp {
             any_hud_hovered = top_hovered || bot_hovered;
         }
 
-        if panel_ease > 0.01 && self.player.state.has_file {
+        if panel_ease > 0.01 && player_ui_mode {
             let pop_hovered = self.render_floating_panel(&ctx, canvas_rect, pal, panel_ease);
             any_hud_hovered |= pop_hovered;
         }
 
         if any_hud_hovered {
             self.last_pointer_activity = Instant::now();
-        } else if self.player.state.has_file
-            && !self.player.state.paused
-            && !panel_open
-            && !self.show_shortcuts
-        {
+        } else if player_ui_mode && !is_paused && !panel_open && !self.show_shortcuts {
             if hud_visible {
                 let remaining = Duration::from_millis(2450).saturating_sub(idle_elapsed);
                 ctx.request_repaint_after(remaining);
@@ -2929,13 +3315,13 @@ impl eframe::App for LwmpApp {
             }
         }
 
-        if stats_ease > 0.01 && self.player.state.has_file {
+        if stats_ease > 0.01 && player_ui_mode {
             self.render_stats_hud(&ctx, canvas_rect, pal, stats_ease);
         }
 
         // Click anywhere outside an open panel to dismiss it (skipping drags started inside
         // or clicks on the toggle button itself).
-        if self.player.state.has_file {
+        if player_ui_mode {
             let (outside_click, click_pos, press_origin) = ctx.input(|i| {
                 (
                     i.pointer.primary_clicked() || i.pointer.secondary_clicked(),
@@ -2949,8 +3335,7 @@ impl eframe::App for LwmpApp {
                     && press_origin.is_none_or(|orig| !rect.contains(orig))
             };
             if self.panel != OverlayPanel::None && !self.panel_toggled_this_frame {
-                let pop_rect =
-                    Self::popover_rect_for(canvas_rect, self.panel, panel_ease.max(1.0));
+                let pop_rect = Self::popover_rect_for(canvas_rect, self.panel, panel_ease.max(1.0));
                 if clicked_outside(pop_rect) {
                     self.panel = OverlayPanel::None;
                 }
@@ -2996,7 +3381,7 @@ impl eframe::App for LwmpApp {
                         pal,
                         1.0,
                     );
-                    let drop_msg = if shift_held && self.player.state.has_file {
+                    let drop_msg = if shift_held && has_file {
                         "Drop to queue next"
                     } else {
                         "Drop video or subtitle to play now"
@@ -3063,7 +3448,10 @@ fn welcome_action_row(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(11),
-            Stroke::new(1.0, lerp_color(pal.border_subtle, pal.border_strong, hover_t)),
+            Stroke::new(
+                1.0,
+                lerp_color(pal.border_subtle, pal.border_strong, hover_t),
+            ),
             egui::StrokeKind::Inside,
         );
 

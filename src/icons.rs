@@ -74,11 +74,8 @@ impl IconSet {
             IconKind::RotateCw,
         ] {
             if let Some(img) = rasterize_svg(svg_markup(kind), 64) {
-                let handle = ctx.load_texture(
-                    format!("icon_{kind:?}"),
-                    img,
-                    TextureOptions::LINEAR,
-                );
+                let handle =
+                    ctx.load_texture(format!("icon_{kind:?}"), img, TextureOptions::LINEAR);
                 textures.insert(kind, handle);
             }
         }
@@ -183,11 +180,7 @@ fn svg_markup(kind: IconKind) -> &'static str {
     }
 }
 
-pub fn traffic_light_group(
-    ui: &mut Ui,
-    is_fullscreen: bool,
-    alpha_mul: f32,
-) -> (bool, bool, bool) {
+pub fn traffic_light_group(ui: &mut Ui, is_fullscreen: bool, alpha_mul: f32) -> (bool, bool, bool) {
     let mut close_clicked = false;
     let mut min_clicked = false;
     let mut zoom_clicked = false;
@@ -263,17 +256,26 @@ pub fn traffic_light_group(
                 TrafficLightKind::Close => {
                     let d = 2.6;
                     painter.line_segment(
-                        [pos2(center.x - d, center.y - d), pos2(center.x + d, center.y + d)],
+                        [
+                            pos2(center.x - d, center.y - d),
+                            pos2(center.x + d, center.y + d),
+                        ],
                         stroke,
                     );
                     painter.line_segment(
-                        [pos2(center.x + d, center.y - d), pos2(center.x - d, center.y + d)],
+                        [
+                            pos2(center.x + d, center.y - d),
+                            pos2(center.x - d, center.y + d),
+                        ],
                         stroke,
                     );
                 }
                 TrafficLightKind::Minimize => {
                     painter.line_segment(
-                        [pos2(center.x - 3.2, center.y), pos2(center.x + 3.2, center.y)],
+                        [
+                            pos2(center.x - 3.2, center.y),
+                            pos2(center.x + 3.2, center.y),
+                        ],
                         stroke,
                     );
                 }
@@ -367,11 +369,14 @@ pub fn icon_button(
             lerp_color(Color32::from_rgb(214, 219, 230), Color32::WHITE, hover_t)
         };
         let icon_scale = 0.62 + 0.05 * hover_t;
-        let icon_rect = Rect::from_center_size(
-            rect.center(),
-            vec2(size * icon_scale, size * icon_scale),
+        let icon_rect =
+            Rect::from_center_size(rect.center(), vec2(size * icon_scale, size * icon_scale));
+        icons.paint(
+            ui.painter(),
+            icon_rect,
+            kind,
+            with_alpha(base_col, alpha_mul),
         );
-        icons.paint(ui.painter(), icon_rect, kind, with_alpha(base_col, alpha_mul));
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -389,11 +394,9 @@ pub fn osc_play_button(
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
-        let hover_t = ui.ctx().animate_bool_with_time(
-            ui.scope_id().with("osc_play_hover"),
-            hovered,
-            0.12,
-        );
+        let hover_t =
+            ui.ctx()
+                .animate_bool_with_time(ui.scope_id().with("osc_play_hover"), hovered, 0.12);
         if pressed || hover_t > 0.02 {
             let a = if pressed { 52.0 } else { 34.0 * hover_t };
             ui.painter().circle_filled(
@@ -406,7 +409,12 @@ pub fn osc_play_button(
                 size * 0.48,
                 Stroke::new(
                     1.0,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (56.0 * hover_t * alpha_mul) as u8),
+                    Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (56.0 * hover_t * alpha_mul) as u8,
+                    ),
                 ),
             );
         }
@@ -416,10 +424,8 @@ pub fn osc_play_button(
             IconKind::Pause
         };
         let icon_scale = 0.68 + 0.06 * hover_t;
-        let icon_rect = Rect::from_center_size(
-            rect.center(),
-            vec2(size * icon_scale, size * icon_scale),
-        );
+        let icon_rect =
+            Rect::from_center_size(rect.center(), vec2(size * icon_scale, size * icon_scale));
         icons.paint(
             ui.painter(),
             icon_rect,
@@ -469,6 +475,9 @@ pub fn draw_iina_emblem(
             255,
         ),
     );
-    let play_rect = Rect::from_center_size(center + vec2(size * 0.02, 0.0), vec2(size * 0.32, size * 0.32));
+    let play_rect = Rect::from_center_size(
+        center + vec2(size * 0.02, 0.0),
+        vec2(size * 0.32, size * 0.32),
+    );
     icons.paint(painter, play_rect, IconKind::Play, Color32::WHITE);
 }

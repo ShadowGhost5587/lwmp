@@ -155,7 +155,7 @@ impl Playlist {
         }
         if self.loop_mode == LoopMode::All {
             self.current = Some(0);
-            return self.items.get(0);
+            return self.items.first();
         }
         None
     }
@@ -175,14 +175,6 @@ impl Playlist {
             return self.items.get(last);
         }
         None
-    }
-
-    pub fn first_index(&self) -> Option<usize> {
-        if self.items.is_empty() {
-            None
-        } else {
-            Some(0)
-        }
     }
 }
 
@@ -274,9 +266,14 @@ mod tests {
 
     #[test]
     fn playlist_step_prev_and_dedup_work() {
+        let dir = std::env::temp_dir().join(format!("lwmp_pl_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp playlist test dir");
+        let a = dir.join("clip_a.mp4");
+        let b = dir.join("clip_b.mkv");
+        std::fs::write(&a, b"a").expect("write dummy clip_a");
+        std::fs::write(&b, b"b").expect("write dummy clip_b");
+
         let mut pl = Playlist::default();
-        let a = PathBuf::from("/tmp/clip_a.mp4");
-        let b = PathBuf::from("/tmp/clip_b.mkv");
         assert_eq!(pl.add_paths(&[a.clone(), b.clone(), a.clone()]), Some(0));
         assert_eq!(pl.items.len(), 2);
 
@@ -286,6 +283,8 @@ mod tests {
         pl.loop_mode = LoopMode::All;
         let wrapped_prev = pl.step_prev().expect("wraps to end");
         assert_eq!(wrapped_prev.path, b);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

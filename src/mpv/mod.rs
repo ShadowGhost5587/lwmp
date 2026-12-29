@@ -234,7 +234,11 @@ impl MpvPlayer {
         }
         if std::env::var_os("LWMP_MPV_LOG").is_some() {
             let _ = set_option_cstr(handle, c"terminal", c"yes");
-            let _ = set_option_cstr(handle, c"msg-level", c"all=warn,vd=v,vo/libmpv=v,cplayer=info");
+            let _ = set_option_cstr(
+                handle,
+                c"msg-level",
+                c"all=warn,vd=v,vo/libmpv=v,cplayer=info",
+            );
         }
 
         let init_rc = unsafe { mpv_initialize(handle) };
@@ -343,8 +347,7 @@ impl MpvPlayer {
         if !meta.is_file() {
             return Err(format!("Not a readable media file: {}", path.display()));
         }
-        std::fs::File::open(path)
-            .map_err(|e| format!("Cannot open '{}': {e}", path.display()))?;
+        std::fs::File::open(path).map_err(|e| format!("Cannot open '{}': {e}", path.display()))?;
         self.load_target(s)
     }
 
@@ -356,6 +359,8 @@ impl MpvPlayer {
         self.state.duration = 0.0;
         self.state.tracks.clear();
         self.state.stats = MediaStats::default();
+        let _ = self.set_property_cstr(c"vid", c"auto");
+        let _ = self.set_property_cstr(c"aid", c"auto");
         self.command_async_cstr(&[c"loadfile", &ctarget, c"replace"])?;
         self.state.has_file = true;
         let _ = self.set_property_flag(c"pause", false);
@@ -471,7 +476,12 @@ impl MpvPlayer {
         let mut seen_selected = false;
 
         if self.state.sub_visibility {
-            for t in self.state.tracks.iter().filter(|t| t.kind == TrackKind::Sub) {
+            for t in self
+                .state
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Sub)
+            {
                 if first_id.is_none() {
                     first_id = Some(t.id);
                     first_name = Some(t.display_name());
@@ -511,7 +521,12 @@ impl MpvPlayer {
         let mut next_after_sel: Option<(i64, String)> = None;
         let mut seen_selected = false;
 
-        for t in self.state.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+        for t in self
+            .state
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+        {
             if first_id.is_none() {
                 first_id = Some(t.id);
                 first_name = Some(t.display_name());
@@ -735,8 +750,9 @@ impl MpvPlayer {
             PROP_MEDIA_TITLE if prop.format == MPV_FORMAT_STRING && !prop.data.is_null() => {
                 let ptr = unsafe { *(prop.data as *const *const c_char) };
                 if !ptr.is_null() {
-                    self.state.stats.media_title =
-                        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                    self.state.stats.media_title = unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned();
                 }
             }
             PROP_EOF_REACHED if prop.format == MPV_FORMAT_FLAG && !prop.data.is_null() => {
@@ -900,7 +916,9 @@ impl MpvPlayer {
         if ptr.is_null() {
             return None;
         }
-        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { mpv_free(ptr as *mut c_void) };
         Some(s)
     }
@@ -1037,7 +1055,10 @@ impl MpvRenderer {
         let mut render_ctx: *mut mpv_render_context = ptr::null_mut();
         let rc = unsafe { mpv_render_context_create(&mut render_ctx, mpv, params.as_mut_ptr()) };
         if rc < 0 || render_ctx.is_null() {
-            return Err(format!("mpv_render_context_create failed: {}", mpv_error(rc)));
+            return Err(format!(
+                "mpv_render_context_create failed: {}",
+                mpv_error(rc)
+            ));
         }
 
         let needs_render = Arc::new(AtomicBool::new(true));
@@ -1047,7 +1068,11 @@ impl MpvRenderer {
         });
         let update_ptr = (&*update_ctx as *const RenderUpdateCtx) as *mut c_void;
         unsafe {
-            mpv_render_context_set_update_callback(render_ctx, Some(on_mpv_render_update), update_ptr);
+            mpv_render_context_set_update_callback(
+                render_ctx,
+                Some(on_mpv_render_update),
+                update_ptr,
+            );
         }
 
         Ok(Self {
@@ -1126,7 +1151,9 @@ fn mpv_error(code: i32) -> String {
     if ptr.is_null() {
         format!("mpv error {code}")
     } else {
-        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1200,7 +1227,11 @@ fn node_str(node: &mpv_node) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -1219,10 +1250,7 @@ mod tests {
             player.get_property_string(c"cscale").as_deref(),
             Some("bilinear")
         );
-        assert_eq!(
-            player.get_property_string(c"deband").as_deref(),
-            Some("no")
-        );
+        assert_eq!(player.get_property_string(c"deband").as_deref(), Some("no"));
         player.set_hwdec_enabled(false);
         assert!(!player.state.hwdec_enabled);
         let events = player.poll_events();
@@ -1336,7 +1364,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(recovered, "player should recover cleanly after a corrupt file");
+        assert!(
+            recovered,
+            "player should recover cleanly after a corrupt file"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

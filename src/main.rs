@@ -51,7 +51,10 @@ fn main() -> eframe::Result<()> {
         match mpv::MpvPlayer::new(egui::Context::default()) {
             Ok(_) => diag::log("INFO", "Headless libmpv smoke check passed"),
             Err(err) => {
-                diag::log("ERROR", &format!("Headless libmpv smoke check failed: {err}"));
+                diag::log(
+                    "ERROR",
+                    &format!("Headless libmpv smoke check failed: {err}"),
+                );
                 eprint!("{}", diag::recent_report());
                 std::process::exit(1);
             }

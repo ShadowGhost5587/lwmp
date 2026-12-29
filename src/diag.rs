@@ -132,10 +132,6 @@ pub fn log(level: &str, message: &str) {
     }
 }
 
-pub fn log_path() -> Option<PathBuf> {
-    state().lock().ok().and_then(|g| g.log_path.clone())
-}
-
 pub fn recent_report() -> String {
     let Ok(guard) = state().lock() else {
         return "Diagnostics unavailable (lock poisoned)".to_string();

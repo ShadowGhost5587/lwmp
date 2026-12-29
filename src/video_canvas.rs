@@ -196,8 +196,16 @@ impl BlurTarget {
         let tex = unsafe { gl.create_texture().ok()? };
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,
@@ -549,7 +557,8 @@ impl VideoSurface {
                     gl.disable(glow::SCISSOR_TEST);
                 }
                 gl.viewport(0, 0, vp.width_px, vp.height_px);
-                self.renderer.render_to_fbo(0, vp.width_px, vp.height_px, true);
+                self.renderer
+                    .render_to_fbo(0, vp.width_px, vp.height_px, true);
                 self.has_rendered_frame = true;
                 self.tex_valid = false;
                 self.blur_dirty = true;
@@ -558,12 +567,7 @@ impl VideoSurface {
                 if scissor_was_enabled {
                     gl.enable(glow::SCISSOR_TEST);
                 }
-                self.last_canvas_vp = Some([
-                    0.0,
-                    0.0,
-                    vp.width_px as f32,
-                    vp.height_px as f32,
-                ]);
+                self.last_canvas_vp = Some([0.0, 0.0, vp.width_px as f32, vp.height_px as f32]);
                 return;
             }
 
@@ -890,8 +894,16 @@ impl VideoSurface {
                 return;
             };
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,

@@ -111,9 +111,10 @@ fn configure_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
     ];
     if let Some(bytes) = load_first_font(&prop_candidates) {
-        fonts
-            .font_data
-            .insert("lwmp_ui_sans".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "lwmp_ui_sans".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
             list.insert(0, "lwmp_ui_sans".to_owned());
         }
@@ -125,9 +126,10 @@ fn configure_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
     ];
     if let Some(bytes) = load_first_font(&mono_candidates) {
-        fonts
-            .font_data
-            .insert("lwmp_ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "lwmp_ui_mono".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
         if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
             list.insert(0, "lwmp_ui_mono".to_owned());
         }
@@ -205,7 +207,10 @@ pub fn paint_glass_chrome(
     if rect.width() > inset_x * 2.5 {
         let top_y = rect.top() + 1.0;
         painter.line_segment(
-            [pos2(rect.left() + inset_x, top_y), pos2(rect.right() - inset_x, top_y)],
+            [
+                pos2(rect.left() + inset_x, top_y),
+                pos2(rect.right() - inset_x, top_y),
+            ],
             Stroke::new(1.0, with_alpha(pal.border_rim_top, alpha_mul * 0.85)),
         );
     }
@@ -219,22 +224,16 @@ pub fn toggle_switch(ui: &mut Ui, id_source: &str, value: &mut bool, pal: Palett
         resp.mark_changed();
     }
     if ui.is_rect_visible(rect) {
-        let anim = ui.ctx().animate_bool_with_time(
-            egui::Id::unique(("switch", id_source)),
-            *value,
-            0.16,
-        );
+        let anim =
+            ui.ctx()
+                .animate_bool_with_time(egui::Id::unique(("switch", id_source)), *value, 0.16);
         let hover_t = ui.ctx().animate_bool_with_time(
             egui::Id::unique(("switch_hover", id_source)),
             resp.hovered(),
             0.12,
         );
-        let track_off = Color32::from_rgba_unmultiplied(
-            255,
-            255,
-            255,
-            (36.0 + 20.0 * hover_t) as u8,
-        );
+        let track_off =
+            Color32::from_rgba_unmultiplied(255, 255, 255, (36.0 + 20.0 * hover_t) as u8);
         let track_col = lerp_color(track_off, pal.accent, anim);
         ui.painter().rect_filled(rect, 10.0, track_col);
         ui.painter().rect_stroke(
@@ -384,7 +383,8 @@ pub fn modern_slider(
             );
         }
 
-        let knob_x = (track_rect.left() + fill_w).clamp(track_rect.left() + 6.0, track_rect.right() - 6.0);
+        let knob_x =
+            (track_rect.left() + fill_w).clamp(track_rect.left() + 6.0, track_rect.right() - 6.0);
         let knob_r = egui::lerp(5.5..=7.5, hover_anim);
         if hover_anim > 0.05 {
             ui.painter().circle_filled(
@@ -393,11 +393,8 @@ pub fn modern_slider(
                 with_alpha(pal.accent_glow, hover_anim * 0.65),
             );
         }
-        ui.painter().circle_filled(
-            pos2(knob_x, track_rect.center().y),
-            knob_r,
-            Color32::WHITE,
-        );
+        ui.painter()
+            .circle_filled(pos2(knob_x, track_rect.center().y), knob_r, Color32::WHITE);
     }
 
     changed
@@ -425,13 +422,19 @@ pub fn paint_liquid_welcome_bg(painter: &egui::Painter, rect: Rect) {
     );
     paint_glow_disc(
         painter,
-        pos2(rect.left() + rect.width() * 0.24, rect.top() + rect.height() * 0.42),
+        pos2(
+            rect.left() + rect.width() * 0.24,
+            rect.top() + rect.height() * 0.42,
+        ),
         rect.width().max(rect.height()) * 0.46,
         Color32::from_rgba_unmultiplied(10, 132, 255, 86),
     );
     paint_glow_disc(
         painter,
-        pos2(rect.right() - rect.width() * 0.16, rect.bottom() - rect.height() * 0.22),
+        pos2(
+            rect.right() - rect.width() * 0.16,
+            rect.bottom() - rect.height() * 0.22,
+        ),
         rect.width().max(rect.height()) * 0.38,
         Color32::from_rgba_unmultiplied(94, 92, 230, 62),
     );
