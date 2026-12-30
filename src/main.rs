@@ -3,6 +3,7 @@ mod diag;
 mod icons;
 mod mpv;
 mod playlist;
+mod session;
 mod theme;
 mod video_canvas;
 

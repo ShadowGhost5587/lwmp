@@ -204,13 +204,6 @@ impl MpvPlayer {
             (c"hwdec", c"auto-safe"),
             (c"vd-lavc-threads", c"0"),
             (c"load-scripts", c"no"),
-            (c"load-auto-profiles", c"no"),
-            (c"load-commands", c"no"),
-            (c"load-console", c"no"),
-            (c"load-context-menu", c"no"),
-            (c"load-positioning", c"no"),
-            (c"load-select", c"no"),
-            (c"load-stats-overlay", c"no"),
             (c"ytdl", c"no"),
             (c"keep-open", c"yes"),
             (c"idle", c"yes"),
@@ -230,7 +223,39 @@ impl MpvPlayer {
         ];
 
         for &(k, v) in pre_opts {
-            set_option_cstr(handle, k, v)?;
+            if let Err(err) = set_option_cstr(handle, k, v) {
+                unsafe { mpv_terminate_destroy(handle) };
+                return Err(format!(
+                    "libmpv option '{}' failed: {err}",
+                    k.to_string_lossy()
+                ));
+            }
+        }
+
+        // Builtin-script toggles added in newer libmpv versions (0.38–0.40+);
+        // older distro packages (e.g. libmpv 0.37 on Ubuntu 24.04) do not define all of them.
+        let optional_pre_opts: &[(&CStr, &CStr)] = &[
+            (c"load-auto-profiles", c"no"),
+            (c"load-commands", c"no"),
+            (c"load-console", c"no"),
+            (c"load-context-menu", c"no"),
+            (c"load-positioning", c"no"),
+            (c"load-select", c"no"),
+            (c"load-stats-overlay", c"no"),
+        ];
+
+        for &(k, v) in optional_pre_opts {
+            if let Err(err) = set_option_cstr(handle, k, v)
+                && err != "option not found"
+            {
+                diag::log(
+                    "WARN",
+                    &format!(
+                        "Optional libmpv option '{}' failed: {err}",
+                        k.to_string_lossy()
+                    ),
+                );
+            }
         }
         if std::env::var_os("LWMP_MPV_LOG").is_some() {
             let _ = set_option_cstr(handle, c"terminal", c"yes");
@@ -429,6 +454,11 @@ impl MpvPlayer {
         let _ = self.set_property_flag(c"mute", next);
     }
 
+    pub fn set_muted(&mut self, muted: bool) {
+        self.state.muted = muted;
+        let _ = self.set_property_flag(c"mute", muted);
+    }
+
     pub fn set_speed(&mut self, speed: f64) {
         let s = speed.clamp(0.25, 4.0);
         self.state.speed = s;
@@ -461,12 +491,19 @@ impl MpvPlayer {
         self.refresh_tracks();
     }
 
-    pub fn add_external_sub(&mut self, path: &Path) {
-        if let Some(s) = path.to_str()
-            && let Ok(cs) = CString::new(s)
-        {
-            let _ = self.command_async_cstr(&[c"sub-add", &cs, c"select"]);
+    pub fn add_external_sub(&mut self, path: &Path) -> Result<(), String> {
+        let s = path
+            .to_str()
+            .ok_or_else(|| format!("Subtitle path is not valid UTF-8: {}", path.display()))?;
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| format!("Cannot access subtitle '{}': {e}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("Not a subtitle file: {}", path.display()));
         }
+        std::fs::File::open(path)
+            .map_err(|e| format!("Cannot open subtitle '{}': {e}", path.display()))?;
+        let cs = CString::new(s).map_err(|e| format!("Invalid subtitle path: {e}"))?;
+        self.command_async_cstr(&[c"sub-add", &cs, c"select"])
     }
 
     pub fn cycle_sub_track(&mut self) -> String {

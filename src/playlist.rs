@@ -176,6 +176,30 @@ impl Playlist {
         }
         None
     }
+
+    pub fn remove(&mut self, index: usize) -> Option<PlaylistItem> {
+        if index >= self.items.len() {
+            return None;
+        }
+        let current_path = self.current_item().map(|item| item.path.clone());
+        let removed = self.items.remove(index);
+        self.current = current_path
+            .and_then(|path| self.items.iter().position(|item| item.path == path))
+            .or_else(|| (!self.items.is_empty()).then_some(index.min(self.items.len() - 1)));
+        Some(removed)
+    }
+
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.items.len() || to >= self.items.len() || from == to {
+            return false;
+        }
+        let current_path = self.current_item().map(|item| item.path.clone());
+        let item = self.items.remove(from);
+        self.items.insert(to, item);
+        self.current =
+            current_path.and_then(|path| self.items.iter().position(|item| item.path == path));
+        true
+    }
 }
 
 pub fn is_supported_media(path: &Path) -> bool {

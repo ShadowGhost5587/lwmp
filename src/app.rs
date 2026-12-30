@@ -21,6 +21,7 @@ use crate::playlist::{
     MEDIA_EXTENSIONS, Playlist, SUBTITLE_EXTENSIONS, format_time, is_supported_media,
     is_supported_subtitle,
 };
+use crate::session::SavedSession;
 use crate::theme::{
     Palette, configure_egui_style, ease_out_cubic, glass_pill_button, lerp_color, modern_slider,
     paint_glass_chrome, paint_liquid_welcome_bg, paint_vertical_gradient, toggle_switch,
@@ -37,6 +38,7 @@ enum QuickTab {
     Video,
     Audio,
     Subtitles,
+    Queue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,7 @@ enum OverlayPanel {
 #[derive(Debug)]
 enum DialogResult {
     MediaReplace(Vec<PathBuf>),
+    MediaAppend(Vec<PathBuf>),
     Folder(PathBuf),
     Subtitle(PathBuf),
     Cancelled,
@@ -107,9 +110,27 @@ pub struct LwmpApp {
     playback_error: Option<String>,
     hwdec_retried_for_current: bool,
     consecutive_load_errors: usize,
+    pending_restore: Option<SavedSession>,
+    pending_play_label: Option<String>,
+    last_session_save: Instant,
 }
 
 impl LwmpApp {
+    fn save_session(&self) {
+        if self.pending_restore.is_some() {
+            return;
+        }
+        let state = self.state();
+        SavedSession::save(
+            &self.playlist,
+            if state.has_file { state.position } else { 0.0 },
+            state.volume,
+            state.muted,
+            state.speed,
+            state.paused,
+        );
+    }
+
     pub fn new(cc: &CreationContext<'_>, initial_paths: Vec<PathBuf>) -> Self {
         configure_egui_style(&cc.egui_ctx);
         let icons = IconSet::new(&cc.egui_ctx);
@@ -117,6 +138,16 @@ impl LwmpApp {
         let raw_display = cc.display_handle().ok().map(|d| d.as_raw());
         let (player, surface_opt, init_error) =
             Self::init_backend(&cc.egui_ctx, get_proc_address.as_ref(), raw_display);
+        let restored = if initial_paths.is_empty() {
+            SavedSession::load()
+        } else {
+            None
+        };
+        let (playlist, pending_restore) = if let Some(saved) = restored {
+            (saved.playlist.clone(), Some(saved))
+        } else {
+            (Playlist::default(), None)
+        };
 
         Self {
             player,
@@ -125,7 +156,7 @@ impl LwmpApp {
             raw_display,
             surface: Arc::new(Mutex::new(surface_opt)),
             icons,
-            playlist: Playlist::default(),
+            playlist,
             panel: OverlayPanel::None,
             last_panel: OverlayPanel::QuickSettings(QuickTab::Video),
             last_quick_tab: QuickTab::Video,
@@ -154,6 +185,9 @@ impl LwmpApp {
             playback_error: None,
             hwdec_retried_for_current: false,
             consecutive_load_errors: 0,
+            pending_restore,
+            pending_play_label: None,
+            last_session_save: Instant::now(),
         }
     }
 
@@ -229,6 +263,9 @@ impl LwmpApp {
 
         match player.load_file(path) {
             Ok(()) => {
+                self.pending_play_label = path
+                    .file_name()
+                    .map(|name| format!("Playing: {}", name.to_string_lossy()));
                 self.ensure_player_window_size(ctx);
                 self.force_video_redraw();
             }
@@ -239,6 +276,7 @@ impl LwmpApp {
     }
 
     fn handle_media_failure(&mut self, ctx: &egui::Context, path_hint: Option<&Path>, err: &str) {
+        self.pending_play_label = None;
         let current_path = path_hint
             .map(Path::to_path_buf)
             .or_else(|| self.playlist.current_item().map(|i| i.path.clone()));
@@ -272,12 +310,14 @@ impl LwmpApp {
                 ),
             );
             if player.load_file(path).is_ok() {
+                self.pending_play_label = Some(format!("Playing: {label}"));
                 self.force_video_redraw();
-                self.show_osd("Hardware decode unavailable — switched to Software");
+                self.show_osd("Retrying with software decode");
                 return;
             }
         }
 
+        self.pending_restore = None;
         self.consecutive_load_errors += 1;
         if self.playlist.items.len() > 1
             && self.consecutive_load_errors < self.playlist.items.len()
@@ -375,13 +415,15 @@ impl LwmpApp {
     fn toggle_quick_settings(&mut self, tab_override: Option<QuickTab>) {
         self.panel_toggled_this_frame = true;
         if let Some(tab) = tab_override {
-            self.last_quick_tab = tab;
             if matches!(self.panel, OverlayPanel::QuickSettings(t) if t == tab) {
                 self.panel = OverlayPanel::None;
             } else {
                 let mode = OverlayPanel::QuickSettings(tab);
                 self.panel = mode;
                 self.last_panel = mode;
+                if tab != QuickTab::Queue {
+                    self.last_quick_tab = tab;
+                }
             }
             return;
         }
@@ -458,16 +500,30 @@ impl LwmpApp {
         }
 
         let mut last_sub_name = None;
-        if let Some(player) = self.player.as_mut() {
-            for sub in subs {
-                player.add_external_sub(&sub);
-                if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
-                    last_sub_name = Some(name.to_string());
+        let mut subtitle_error = None;
+        for sub in subs {
+            let result = self
+                .player
+                .as_mut()
+                .map(|player| player.add_external_sub(&sub));
+            match result {
+                Some(Ok(())) => {
+                    if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
+                        last_sub_name = Some(name.to_string());
+                    }
                 }
+                Some(Err(err)) => {
+                    diag::log("WARN", &format!("External subtitle failed: {err}"));
+                    self.playback_error = Some(err.clone());
+                    subtitle_error = Some(err);
+                }
+                None => {}
             }
         }
-        if let Some(name) = last_sub_name {
-            self.show_osd(format!("Subtitle loaded: {name}"));
+        if let Some(err) = subtitle_error {
+            self.show_osd(format!("Subtitle error: {err}"));
+        } else if let Some(name) = last_sub_name {
+            self.show_osd(format!("Subtitle queued: {name}"));
         }
 
         let shift_held = ctx.input(|i| i.modifiers.shift);
@@ -482,11 +538,6 @@ impl LwmpApp {
                 .push(crate::playlist::PlaylistItem::from_path(first.clone()));
             self.playlist.select(0);
             self.try_open_media(ctx, &first, true);
-            if self.playback_error.is_none()
-                && let Some(name) = first.file_name().and_then(|n| n.to_str())
-            {
-                self.show_osd(format!("Playing: {name}"));
-            }
             return;
         }
 
@@ -503,9 +554,6 @@ impl LwmpApp {
             self.consecutive_load_errors = 0;
             if let Some(first) = self.playlist.replace_with(&media).cloned() {
                 self.try_open_media(ctx, &first.path, true);
-                if self.playback_error.is_none() {
-                    self.show_osd(format!("Playing: {}", first.title));
-                }
             }
         }
     }
@@ -534,6 +582,14 @@ impl LwmpApp {
                         Some("No supported media files were selected.".to_string());
                 }
             }
+            DialogResult::MediaAppend(paths) => {
+                if let Some(first) = self.playlist.add_paths(&paths)
+                    && !self.state().has_file
+                {
+                    self.playlist.select(first);
+                    self.load_playlist_current(ctx);
+                }
+            }
             DialogResult::Folder(dir) => {
                 let was_empty = !self.state().has_file;
                 if let Some(idx) = self.playlist.add_paths(&[dir]) {
@@ -548,9 +604,18 @@ impl LwmpApp {
                 }
             }
             DialogResult::Subtitle(sub) => {
-                if let Some(player) = self.player.as_mut() {
-                    player.add_external_sub(&sub);
-                    self.show_osd("External subtitle loaded");
+                let result = self
+                    .player
+                    .as_mut()
+                    .map(|player| player.add_external_sub(&sub));
+                match result {
+                    Some(Ok(())) => self.show_osd("Subtitle queued"),
+                    Some(Err(err)) => {
+                        diag::log("WARN", &format!("External subtitle failed: {err}"));
+                        self.playback_error = Some(err.clone());
+                        self.show_osd(format!("Subtitle error: {err}"));
+                    }
+                    None => {}
                 }
             }
         }
@@ -567,6 +632,24 @@ impl LwmpApp {
             let dialog = rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS);
             let msg = match dialog.pick_files() {
                 Some(files) if !files.is_empty() => DialogResult::MediaReplace(files),
+                _ => DialogResult::Cancelled,
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_queue_media_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dialog = rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS);
+            let msg = match dialog.pick_files() {
+                Some(files) if !files.is_empty() => DialogResult::MediaAppend(files),
                 _ => DialogResult::Cancelled,
             };
             let _ = tx.send(msg);
@@ -2140,6 +2223,7 @@ impl LwmpApp {
         let (w, target_h) = match panel {
             OverlayPanel::QuickSettings(QuickTab::Video | QuickTab::Audio) => (276.0, 442.0),
             OverlayPanel::QuickSettings(QuickTab::Subtitles) => (276.0, 368.0),
+            OverlayPanel::QuickSettings(QuickTab::Queue) => (330.0, 442.0),
             OverlayPanel::None => (276.0, 380.0),
         };
         let max_h = (canvas_rect.height() - 166.0).clamp(220.0, target_h);
@@ -2225,6 +2309,7 @@ impl LwmpApp {
             QuickTab::Video => 0.0,
             QuickTab::Audio => 1.0,
             QuickTab::Subtitles => 2.0,
+            QuickTab::Queue => 3.0,
         };
         let anim_idx =
             ctx.animate_value_with_time(egui::Id::unique("quick_tab_slide"), target_idx, 0.18);
@@ -2238,7 +2323,7 @@ impl LwmpApp {
         );
 
         let inner_seg = seg_rect.shrink(3.0);
-        let tab_w = inner_seg.width() / 3.0;
+        let tab_w = inner_seg.width() / 4.0;
         let pill_rect = Rect::from_min_size(
             pos2(inner_seg.left() + tab_w * anim_idx, inner_seg.top()),
             vec2(tab_w, inner_seg.height()),
@@ -2253,6 +2338,7 @@ impl LwmpApp {
             (QuickTab::Video, "Video"),
             (QuickTab::Audio, "Audio"),
             (QuickTab::Subtitles, "Subtitles"),
+            (QuickTab::Queue, "Queue"),
         ]
         .into_iter()
         .enumerate()
@@ -2289,7 +2375,9 @@ impl LwmpApp {
                 },
             );
             if resp.clicked() {
-                self.last_quick_tab = tab;
+                if tab != QuickTab::Queue {
+                    self.last_quick_tab = tab;
+                }
                 let mode = OverlayPanel::QuickSettings(tab);
                 self.panel = mode;
                 self.last_panel = mode;
@@ -2298,7 +2386,7 @@ impl LwmpApp {
 
         ui.add_space(10.0);
 
-        if self.state().has_file {
+        if self.state().has_file && active_tab != QuickTab::Queue {
             let preview_w = ui.available_width();
             let (preview_rect, _) = ui.allocate_exact_size(vec2(preview_w, 108.0), Sense::hover());
             if !self.low_effects {
@@ -2330,6 +2418,116 @@ impl LwmpApp {
                 QuickTab::Video => self.render_quick_video(ctx, ui, pal),
                 QuickTab::Audio => self.render_quick_audio(ui, pal),
                 QuickTab::Subtitles => self.render_quick_subtitles(ctx, ui, pal),
+                QuickTab::Queue => self.render_queue(ctx, ui, pal),
+            });
+    }
+
+    fn render_queue(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: Palette) {
+        ui.horizontal(|ui| {
+            if glass_pill_button(ui, "queue_add_files", "+ Add Files", false, pal, 25.0, 11.0)
+                .clicked()
+            {
+                self.open_queue_media_dialog(ctx);
+            }
+            if glass_pill_button(ui, "queue_add_folder", "Folder…", false, pal, 25.0, 11.0)
+                .clicked()
+            {
+                self.open_folder_dialog(ctx);
+            }
+            if !self.playlist.items.is_empty()
+                && glass_pill_button(ui, "queue_clear", "Clear", false, pal, 25.0, 11.0).clicked()
+            {
+                self.playlist.items.clear();
+                self.playlist.current = None;
+                self.pending_play_label = None;
+                if let Some(player) = self.player.as_mut() {
+                    player.stop();
+                }
+                self.panel = OverlayPanel::None;
+            }
+        });
+        ui.add_space(7.0);
+        ui.label(
+            RichText::new(format!("{} items", self.playlist.items.len()))
+                .size(10.5)
+                .color(pal.text_muted),
+        );
+        ui.add_space(3.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut action = None;
+                for index in 0..self.playlist.items.len() {
+                    let item = &self.playlist.items[index];
+                    let is_current = self.playlist.current == Some(index);
+                    ui.horizontal(|ui| {
+                        let title = if is_current {
+                            format!("▶ {}", item.title)
+                        } else {
+                            item.title.clone()
+                        };
+                        let play = ui
+                            .add_sized(
+                                [(ui.available_width() - 95.0).max(80.0), 29.0],
+                                egui::Button::new(RichText::new(title).size(11.0).color(
+                                    if is_current {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                ))
+                                .fill(if is_current {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                } else {
+                                    Color32::TRANSPARENT
+                                }),
+                            )
+                            .on_hover_text(item.path.display().to_string());
+                        if play.clicked() {
+                            action = Some((index, 0));
+                        }
+                        if ui.small_button("↑").on_hover_text("Move up").clicked() {
+                            action = Some((index, 1));
+                        }
+                        if ui.small_button("↓").on_hover_text("Move down").clicked() {
+                            action = Some((index, 2));
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Remove from queue")
+                            .clicked()
+                        {
+                            action = Some((index, 3));
+                        }
+                    });
+                }
+                if let Some((index, kind)) = action {
+                    match kind {
+                        0 => {
+                            self.playlist.select(index);
+                            self.load_playlist_current(ctx);
+                        }
+                        1 if index > 0 => {
+                            self.playlist.move_item(index, index - 1);
+                        }
+                        2 if index + 1 < self.playlist.items.len() => {
+                            self.playlist.move_item(index, index + 1);
+                        }
+                        3 => {
+                            let removing_current = self.playlist.current == Some(index);
+                            self.playlist.remove(index);
+                            if removing_current {
+                                if self.playlist.current_item().is_some() {
+                                    self.load_playlist_current(ctx);
+                                } else if let Some(player) = self.player.as_mut() {
+                                    player.stop();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             });
     }
 
@@ -3070,6 +3268,16 @@ impl eframe::App for LwmpApp {
                 self.startup_frames += 1;
                 ctx.request_repaint();
             }
+        } else if self.startup_frames < 2 {
+            self.startup_frames += 1;
+            if self.startup_frames == 2
+                && self.pending_restore.is_some()
+                && let Some(item) = self.playlist.current_item().cloned()
+            {
+                self.try_open_media(&ctx, &item.path, true);
+            } else if self.startup_frames < 2 {
+                ctx.request_repaint();
+            }
         }
         self.poll_dialog(&ctx);
 
@@ -3083,6 +3291,20 @@ impl eframe::App for LwmpApp {
                 PlayerEvent::FileLoaded => {
                     self.consecutive_load_errors = 0;
                     self.playback_error = None;
+                    if let Some(saved) = self.pending_restore.take()
+                        && let Some(player) = self.player.as_mut()
+                    {
+                        player.set_volume(saved.volume);
+                        player.set_muted(saved.muted);
+                        player.set_speed(saved.speed);
+                        if saved.position > 0.0 {
+                            player.seek_absolute(saved.position);
+                        }
+                        player.set_paused(saved.paused);
+                    }
+                    if let Some(label) = self.pending_play_label.take() {
+                        self.show_osd(label);
+                    }
                     self.update_window_title(&ctx);
                 }
                 PlayerEvent::EndOfFile => {
@@ -3102,6 +3324,11 @@ impl eframe::App for LwmpApp {
                 player.refresh_stats();
             }
             self.last_stats_refresh = Instant::now();
+        }
+
+        if self.last_session_save.elapsed() >= Duration::from_secs(2) {
+            self.save_session();
+            self.last_session_save = Instant::now();
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -3411,6 +3638,7 @@ impl eframe::App for LwmpApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.save_session();
         if let Ok(mut guard) = self.surface.lock()
             && let Some(mut surf) = guard.take()
         {
