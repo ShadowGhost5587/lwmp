@@ -2,7 +2,9 @@
 name = "lwmp"
 version = "0.1.0"
 edition = "2024"
-description = "Lightweight, modern 4K media player powered by Rust, egui (OpenGL), and libmpv"
+license = "MIT"
+repository = "https://github.com/ShadowGhost5587/lwmp"
+description = "Lightweight GPU-accelerated Linux media player powered by Rust, egui (OpenGL), and libmpv"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = [

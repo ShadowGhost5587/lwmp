@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-tarball:
+    name: Build Linux x86_64 Release Tarball
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries and packaging validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libmpv-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            desktop-file-utils \
+            appstream
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting, Clippy, tests, and metadata
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+          desktop-file-validate packaging/flatpak/io.github.lwmp.Player.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.github.lwmp.Player.metainfo.xml
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke check release binary
+        run: |
+          ./target/release/lwmp --version
+          ./target/release/lwmp --diagnostics
+          test -s "${XDG_STATE_HOME:-$HOME/.local/state}/lwmp/lwmp.log"
+
+      - name: Package release archive
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG_DIR="lwmp-${VERSION}-linux-x86_64"
+          mkdir -p "${PKG_DIR}/bin" \
+                   "${PKG_DIR}/share/applications" \
+                   "${PKG_DIR}/share/metainfo" \
+                   "${PKG_DIR}/share/icons/hicolor/scalable/apps" \
+                   dist
+          install -Dm755 target/release/lwmp "${PKG_DIR}/bin/lwmp"
+          install -Dm644 packaging/flatpak/io.github.lwmp.Player.desktop "${PKG_DIR}/share/applications/io.github.lwmp.Player.desktop"
+          install -Dm644 packaging/flatpak/io.github.lwmp.Player.metainfo.xml "${PKG_DIR}/share/metainfo/io.github.lwmp.Player.metainfo.xml"
+          install -Dm644 packaging/flatpak/io.github.lwmp.Player.svg "${PKG_DIR}/share/icons/hicolor/scalable/apps/io.github.lwmp.Player.svg"
+          install -Dm644 LICENSE "${PKG_DIR}/LICENSE"
+          install -Dm644 README.md "${PKG_DIR}/README.md"
+          cat > "${PKG_DIR}/install.sh" << 'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          PREFIX="${HOME}/.local"
+          install -Dm755 "${HERE}/bin/lwmp" "${PREFIX}/bin/lwmp"
+          install -Dm644 "${HERE}/share/applications/io.github.lwmp.Player.desktop" "${PREFIX}/share/applications/io.github.lwmp.Player.desktop"
+          install -Dm644 "${HERE}/share/metainfo/io.github.lwmp.Player.metainfo.xml" "${PREFIX}/share/metainfo/io.github.lwmp.Player.metainfo.xml"
+          install -Dm644 "${HERE}/share/icons/hicolor/scalable/apps/io.github.lwmp.Player.svg" "${PREFIX}/share/icons/hicolor/scalable/apps/io.github.lwmp.Player.svg"
+          sed -i "s|^Exec=lwmp|Exec=${PREFIX}/bin/lwmp|" "${PREFIX}/share/applications/io.github.lwmp.Player.desktop"
+          echo "Installed lwmp to ${PREFIX}/bin/lwmp (requires system libmpv installed)."
+          EOF
+          chmod +x "${PKG_DIR}/install.sh"
+          tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          (cd dist && sha256sum "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256")
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwmp-linux-tarball
+          path: dist/*
+
+  build-flatpak:
+    name: Build Flatpak Bundle
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust and Flatpak tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            flatpak \
+            flatpak-builder \
+            desktop-file-utils \
+            appstream
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+
+      - name: Add Flathub remote and Freedesktop runtime/SDK
+        run: |
+          flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub \
+            org.freedesktop.Platform//24.08 \
+            org.freedesktop.Sdk//24.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//24.08 \
+            org.freedesktop.Platform.ffmpeg-full//24.08
+
+      - name: Build Flatpak bundle
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          export PATH="$HOME/.cargo/bin:$PATH"
+          ./packaging/flatpak/build-flatpak.sh
+          sha256sum lwmp.flatpak > lwmp.flatpak.sha256
+
+      - name: Upload Flatpak artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lwmp-flatpak
+          path: |
+            lwmp.flatpak
+            lwmp.flatpak.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-tarball, build-flatpak]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

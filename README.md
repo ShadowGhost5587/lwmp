@@ -23,6 +23,8 @@ Designed for minimal RAM/CPU overhead, clean Liquid Glass controls, reliable loc
   - Bottom controls: Play/Pause, `-10s` / `+10s`, Previous / Next, Aspect Ratio (`Auto`, `16:9`, `4:3`, `21:9`, `16:10`, `2.35:1`), Playback Speed, Volume slider + Mute, Float on Top, Subtitles toggle, and Fullscreen.
   - Drag-and-drop for video/audio files, folders, and external subtitle files (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.idx`).
   - OSD track cycling reports the newly selected track name or `Muted (Off)` / `Off`.
+- **Daily playback continuity**: Restores the last queue, selected item, playback position, volume, mute, speed, pause state, and loop mode from a local session file. The Queue tab lets you add files or folders, play an item, reorder or remove entries, and clear the queue.
+- **Honest playback feedback**: A file is reported as playing after libmpv confirms it loaded. External subtitle actions report queue acceptance and surface immediate file or command errors.
 
 ---
 
@@ -31,6 +33,7 @@ Designed for minimal RAM/CPU overhead, clean Liquid Glass controls, reliable loc
 `lwmp` stays focused on local media playback:
 - **No network access or telemetry**: The Flatpak manifest grants no network permission (`--share=network` is omitted), and the binary makes no update checks or analytics requests.
 - **No embedded scripting**: `libmpv` is initialized with `load-scripts=no`, `ytdl=no`, and built-in Lua/console/select/context scripts disabled.
+- **Local session data**: The last queue and playback state are stored under `$XDG_STATE_HOME/lwmp/session` (or `~/.local/state/lwmp/session`). This file contains media paths and playback settings and is never sent over the network.
 
 ---
 
@@ -89,6 +92,24 @@ Designed for minimal RAM/CPU overhead, clean Liquid Glass controls, reliable loc
 
 ---
 
+## Installing from GitHub Releases
+
+Once a release tag (such as `v0.1.0`) is published on GitHub Releases, prebuilt Linux packages are attached automatically:
+
+- **Flatpak bundle (recommended across distros):**
+  ```bash
+  flatpak install --user -y lwmp.flatpak
+  flatpak run io.github.lwmp.Player
+  ```
+- **Linux x86_64 tarball (requires system `libmpv`):**
+  ```bash
+  tar -xzf lwmp-*-linux-x86_64.tar.gz
+  cd lwmp-*-linux-x86_64
+  ./install.sh
+  ```
+
+---
+
 ## Packaging & Installation (Flatpak)
 
 Flatpak is the primary packaged release target ([packaging/flatpak/io.github.lwmp.Player.yml](packaging/flatpak/io.github.lwmp.Player.yml)). It uses `org.freedesktop.Platform` `24.08`, requests `org.freedesktop.Platform.ffmpeg-full` for codecs, and builds `libass`, `libplacebo`, `mpv` (`libmpv`), and `lwmp` cleanly inside the Flatpak sandbox without network permission at runtime.
@@ -144,3 +165,9 @@ appstreamcli validate --no-net packaging/flatpak/io.github.lwmp.Player.metainfo.
 ```
 
 Unit tests include synthetic audio container generation and corrupt-file recovery tests using `libmpv` directly with `ao=null` (no copyrighted media fixtures).
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
