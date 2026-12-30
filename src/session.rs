@@ -38,7 +38,7 @@ impl SavedSession {
             match key {
                 "item" => {
                     if let Some(bytes) = decode_hex(value) {
-                        if bytes.contains(&0) {
+                        if bytes.is_empty() || bytes.contains(&0) {
                             continue;
                         }
                         use std::os::unix::ffi::OsStringExt;
@@ -86,6 +86,10 @@ impl SavedSession {
         paused: bool,
     ) {
         let Some(path) = state_path() else { return };
+        if playlist.items.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
         let Some(parent) = path.parent() else { return };
         if fs::create_dir_all(parent).is_err() {
             return;
@@ -168,4 +172,51 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
             Some(((hi << 4) | lo) as u8)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_save_load_and_clear_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("lwmp_session_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create state dir");
+
+        // Test parse/roundtrip via local XDG_STATE_HOME scoped to this unique test
+        let prev = std::env::var_os("XDG_STATE_HOME");
+        unsafe {
+            std::env::set_var("XDG_STATE_HOME", &dir);
+        }
+
+        let mut pl = Playlist::default();
+        pl.items
+            .push(PlaylistItem::from_path(PathBuf::from("/tmp/movie 1.mp4")));
+        pl.items
+            .push(PlaylistItem::from_path(PathBuf::from("/tmp/movie 2.mkv")));
+        pl.current = Some(1);
+        pl.loop_mode = LoopMode::All;
+
+        SavedSession::save(&pl, 42.5, 85.0, true, 1.25, false);
+        let loaded = SavedSession::load().expect("session should load");
+        assert_eq!(loaded.playlist.items.len(), 2);
+        assert_eq!(loaded.playlist.current, Some(1));
+        assert_eq!(loaded.playlist.loop_mode, LoopMode::All);
+        assert!((loaded.position - 42.5).abs() < 0.01);
+        assert!((loaded.volume - 85.0).abs() < 0.01);
+        assert!(loaded.muted);
+        assert!((loaded.speed - 1.25).abs() < 0.01);
+        assert!(!loaded.paused);
+
+        let empty = Playlist::default();
+        SavedSession::save(&empty, 0.0, 100.0, false, 1.0, true);
+        assert!(SavedSession::load().is_none());
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("XDG_STATE_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_STATE_HOME") },
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

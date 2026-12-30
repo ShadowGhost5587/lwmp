@@ -75,26 +75,34 @@ impl Playlist {
     }
 
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> Option<usize> {
+        self.add_paths_counting(paths).0
+    }
+
+    /// Expands media paths/folders, appends new unique items, and returns
+    /// `(index_of_first_matching_or_added_item, newly_added_count)`.
+    pub fn add_paths_counting(&mut self, paths: &[PathBuf]) -> (Option<usize>, usize) {
         let mut expanded = Vec::new();
         for p in paths {
             collect_media_paths(p, &mut expanded);
         }
         if expanded.is_empty() {
-            return None;
+            return (None, 0);
         }
         let first_added = self.items.len();
-        for p in expanded {
-            if !self.items.iter().any(|existing| existing.path == p) {
-                self.items.push(PlaylistItem::from_path(p));
+        for p in &expanded {
+            if !self.items.iter().any(|existing| &existing.path == p) {
+                self.items.push(PlaylistItem::from_path(p.clone()));
             }
         }
-        if self.items.len() > first_added {
-            Some(first_added)
+        let added_count = self.items.len() - first_added;
+        if added_count > 0 {
+            (Some(first_added), added_count)
         } else {
-            // All dropped paths were already in the queue; return index of first match
-            paths
+            // All expanded paths were already in the queue; return index of first expanded match
+            let idx = expanded
                 .first()
-                .and_then(|p| self.items.iter().position(|item| &item.path == p))
+                .and_then(|p| self.items.iter().position(|item| &item.path == p));
+            (idx, 0)
         }
     }
 
@@ -123,8 +131,8 @@ impl Playlist {
             return false;
         };
         match self.loop_mode {
-            LoopMode::Off => cur + 1 < self.items.len(),
-            LoopMode::All | LoopMode::One => !self.items.is_empty(),
+            LoopMode::Off | LoopMode::One => cur + 1 < self.items.len(),
+            LoopMode::All => !self.items.is_empty(),
         }
     }
 
@@ -133,8 +141,8 @@ impl Playlist {
             return false;
         };
         match self.loop_mode {
-            LoopMode::Off => cur > 0,
-            LoopMode::All | LoopMode::One => !self.items.is_empty(),
+            LoopMode::Off | LoopMode::One => cur > 0,
+            LoopMode::All => !self.items.is_empty(),
         }
     }
 
@@ -181,11 +189,16 @@ impl Playlist {
         if index >= self.items.len() {
             return None;
         }
+        let had_current = self.current.is_some();
         let current_path = self.current_item().map(|item| item.path.clone());
         let removed = self.items.remove(index);
         self.current = current_path
             .and_then(|path| self.items.iter().position(|item| item.path == path))
-            .or_else(|| (!self.items.is_empty()).then_some(index.min(self.items.len() - 1)));
+            .or_else(|| {
+                had_current
+                    .then(|| self.items.len().checked_sub(1).map(|last| index.min(last)))
+                    .flatten()
+            });
         Some(removed)
     }
 
@@ -307,6 +320,56 @@ mod tests {
         pl.loop_mode = LoopMode::All;
         let wrapped_prev = pl.step_prev().expect("wraps to end");
         assert_eq!(wrapped_prev.path, b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_move_remove_and_folder_dedup_preserve_state() {
+        let dir = std::env::temp_dir().join(format!("lwmp_pl_queue_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp queue test dir");
+        let a = dir.join("01_alpha.mp4");
+        let b = dir.join("02_beta.mkv");
+        let c = dir.join("03_gamma.webm");
+        std::fs::write(&a, b"a").expect("write a");
+        std::fs::write(&b, b"b").expect("write b");
+        std::fs::write(&c, b"c").expect("write c");
+
+        let mut pl = Playlist::default();
+        assert_eq!(
+            pl.add_paths_counting(std::slice::from_ref(&dir)),
+            (Some(0), 3)
+        );
+        // Re-adding the same folder returns index Some(0) and 0 new items instead of None
+        assert_eq!(
+            pl.add_paths_counting(std::slice::from_ref(&dir)),
+            (Some(0), 0)
+        );
+
+        // Unselected queue remove does not fabricate current selection
+        assert!(pl.current.is_none());
+        pl.remove(0);
+        assert!(pl.current.is_none());
+
+        // Moving current track keeps current pointing to the moved item
+        pl.select(0);
+        assert!(pl.move_item(0, 1));
+        assert_eq!(pl.current, Some(1));
+        assert_eq!(
+            pl.current_item().map(|i| i.path.as_path()),
+            Some(b.as_path())
+        );
+
+        // LoopMode::One does not report has_next on the last track
+        pl.loop_mode = LoopMode::One;
+        assert!(!pl.has_next());
+        assert!(pl.has_prev());
+
+        // Removing the current item selects the remaining item, then None when empty
+        pl.remove(1);
+        assert_eq!(pl.current, Some(0));
+        pl.remove(0);
+        assert!(pl.current.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

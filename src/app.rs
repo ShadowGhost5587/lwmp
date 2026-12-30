@@ -49,9 +49,8 @@ enum OverlayPanel {
 
 #[derive(Debug)]
 enum DialogResult {
-    MediaReplace(Vec<PathBuf>),
-    MediaAppend(Vec<PathBuf>),
-    Folder(PathBuf),
+    Media { paths: Vec<PathBuf>, append: bool },
+    Folder { path: PathBuf, append: bool },
     Subtitle(PathBuf),
     Cancelled,
 }
@@ -333,7 +332,22 @@ impl LwmpApp {
         }
         self.panel = OverlayPanel::None;
         self.restore_welcome_window_size(ctx);
+        self.update_window_title(ctx);
+        self.save_session();
         self.playback_error = Some(format!("Could not play '{label}': {err}"));
+    }
+
+    fn return_to_welcome(&mut self, ctx: &egui::Context) {
+        self.pending_play_label = None;
+        self.pending_restore = None;
+        self.playback_error = None;
+        if let Some(player) = self.player.as_mut() {
+            player.stop();
+        }
+        self.panel = OverlayPanel::None;
+        self.restore_welcome_window_size(ctx);
+        self.update_window_title(ctx);
+        self.save_session();
     }
 
     fn show_osd(&mut self, text: impl Into<String>) {
@@ -377,21 +391,26 @@ impl LwmpApp {
     }
 
     fn play_next(&mut self, ctx: &egui::Context, from_eof: bool) {
+        if from_eof
+            && self.playlist.loop_mode == crate::playlist::LoopMode::One
+            && self.playlist.current_item().is_some()
+        {
+            if let Some(player) = self.player.as_mut() {
+                player.seek_absolute(0.0);
+                player.set_paused(false);
+            }
+            return;
+        }
         if !self.playlist.has_next() {
             if !from_eof {
                 self.show_osd("End of playlist");
             }
             return;
         }
+        self.pending_restore = None;
         if let Some(item) = self.playlist.advance_next(from_eof).cloned() {
-            if from_eof && self.playlist.loop_mode == crate::playlist::LoopMode::One {
-                if let Some(player) = self.player.as_mut() {
-                    player.seek_absolute(0.0);
-                    player.set_paused(false);
-                }
-            } else {
-                self.try_open_media(ctx, &item.path, true);
-            }
+            self.try_open_media(ctx, &item.path, true);
+            self.save_session();
         }
     }
 
@@ -404,7 +423,9 @@ impl LwmpApp {
             }
         }
         if let Some(item) = self.playlist.step_prev().cloned() {
+            self.pending_restore = None;
             self.try_open_media(ctx, &item.path, true);
+            self.save_session();
         } else if let Some(player) = self.player.as_mut()
             && player.state.has_file
         {
@@ -531,6 +552,7 @@ impl LwmpApp {
         if media.is_empty() && !fallback_files.is_empty() {
             // Allow dragging any single unrecognized media file straight to libmpv
             let first = fallback_files[0].clone();
+            self.pending_restore = None;
             self.consecutive_load_errors = 0;
             self.playlist.items.clear();
             self.playlist
@@ -538,6 +560,7 @@ impl LwmpApp {
                 .push(crate::playlist::PlaylistItem::from_path(first.clone()));
             self.playlist.select(0);
             self.try_open_media(ctx, &first, true);
+            self.save_session();
             return;
         }
 
@@ -547,13 +570,19 @@ impl LwmpApp {
 
         let queue_only = self.state().has_file && shift_held;
         if queue_only {
-            if let Some(_idx) = self.playlist.add_paths(&media) {
-                self.show_osd(format!("Queued {} item(s)", media.len()));
+            let (idx, added) = self.playlist.add_paths_counting(&media);
+            if added > 0 {
+                self.show_osd(format!("Queued {added} item(s)"));
+                self.save_session();
+            } else if idx.is_some() {
+                self.show_osd("Already in queue");
             }
         } else {
+            self.pending_restore = None;
             self.consecutive_load_errors = 0;
             if let Some(first) = self.playlist.replace_with(&media).cloned() {
                 self.try_open_media(ctx, &first.path, true);
+                self.save_session();
             }
         }
     }
@@ -573,31 +602,70 @@ impl LwmpApp {
         self.dialog_rx = None;
         match res {
             DialogResult::Cancelled => {}
-            DialogResult::MediaReplace(paths) => {
+            DialogResult::Media {
+                paths,
+                append: false,
+            } => {
+                self.pending_restore = None;
                 self.consecutive_load_errors = 0;
                 if let Some(item) = self.playlist.replace_with(&paths).cloned() {
                     self.try_open_media(ctx, &item.path, true);
+                    self.save_session();
                 } else {
                     self.playback_error =
                         Some("No supported media files were selected.".to_string());
                 }
             }
-            DialogResult::MediaAppend(paths) => {
-                if let Some(first) = self.playlist.add_paths(&paths)
-                    && !self.state().has_file
-                {
-                    self.playlist.select(first);
-                    self.load_playlist_current(ctx);
+            DialogResult::Media {
+                paths,
+                append: true,
+            } => {
+                let (idx, added) = self.playlist.add_paths_counting(&paths);
+                if let Some(first) = idx {
+                    if !self.state().has_file {
+                        self.pending_restore = None;
+                        self.consecutive_load_errors = 0;
+                        self.playlist.select(first);
+                        self.load_playlist_current(ctx);
+                    } else if added > 0 {
+                        self.show_osd(format!("Queued {added} item(s)"));
+                    } else {
+                        self.show_osd("Already in queue");
+                    }
+                    self.save_session();
+                } else {
+                    self.playback_error =
+                        Some("No supported media files were selected.".to_string());
                 }
             }
-            DialogResult::Folder(dir) => {
-                let was_empty = !self.state().has_file;
-                if let Some(idx) = self.playlist.add_paths(&[dir]) {
-                    if was_empty {
+            DialogResult::Folder {
+                path,
+                append: false,
+            } => {
+                self.pending_restore = None;
+                self.consecutive_load_errors = 0;
+                if let Some(item) = self.playlist.replace_with(&[path]).cloned() {
+                    self.try_open_media(ctx, &item.path, true);
+                    self.save_session();
+                } else {
+                    self.playback_error =
+                        Some("No supported media files found in the selected folder.".to_string());
+                }
+            }
+            DialogResult::Folder { path, append: true } => {
+                let (idx, added) = self.playlist.add_paths_counting(&[path]);
+                if let Some(first) = idx {
+                    if !self.state().has_file {
+                        self.pending_restore = None;
                         self.consecutive_load_errors = 0;
-                        self.playlist.select(idx);
+                        self.playlist.select(first);
                         self.load_playlist_current(ctx);
+                    } else if added > 0 {
+                        self.show_osd(format!("Queued {added} item(s)"));
+                    } else {
+                        self.show_osd("Already in queue");
                     }
+                    self.save_session();
                 } else {
                     self.playback_error =
                         Some("No supported media files found in the selected folder.".to_string());
@@ -621,7 +689,7 @@ impl LwmpApp {
         }
     }
 
-    fn open_media_dialog(&mut self, ctx: &egui::Context) {
+    fn open_media_dialog(&mut self, ctx: &egui::Context, append: bool) {
         if self.dialog_rx.is_some() {
             return;
         }
@@ -631,7 +699,10 @@ impl LwmpApp {
         std::thread::spawn(move || {
             let dialog = rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS);
             let msg = match dialog.pick_files() {
-                Some(files) if !files.is_empty() => DialogResult::MediaReplace(files),
+                Some(files) if !files.is_empty() => DialogResult::Media {
+                    paths: files,
+                    append,
+                },
                 _ => DialogResult::Cancelled,
             };
             let _ = tx.send(msg);
@@ -639,25 +710,7 @@ impl LwmpApp {
         });
     }
 
-    fn open_queue_media_dialog(&mut self, ctx: &egui::Context) {
-        if self.dialog_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        self.dialog_rx = Some(rx);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().add_filter("Media", MEDIA_EXTENSIONS);
-            let msg = match dialog.pick_files() {
-                Some(files) if !files.is_empty() => DialogResult::MediaAppend(files),
-                _ => DialogResult::Cancelled,
-            };
-            let _ = tx.send(msg);
-            ctx.request_repaint();
-        });
-    }
-
-    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
+    fn open_folder_dialog(&mut self, ctx: &egui::Context, append: bool) {
         if self.dialog_rx.is_some() {
             return;
         }
@@ -666,7 +719,10 @@ impl LwmpApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let msg = match rfd::FileDialog::new().pick_folder() {
-                Some(folder) => DialogResult::Folder(folder),
+                Some(folder) => DialogResult::Folder {
+                    path: folder,
+                    append,
+                },
                 None => DialogResult::Cancelled,
             };
             let _ = tx.send(msg);
@@ -1083,9 +1139,9 @@ impl LwmpApp {
         }
         if o_key {
             if ctrl && shift {
-                self.open_folder_dialog(ctx);
+                self.open_folder_dialog(ctx, false);
             } else if !alt {
-                self.open_media_dialog(ctx);
+                self.open_media_dialog(ctx, false);
             }
         }
         if period && bare && self.state().has_file {
@@ -1103,7 +1159,9 @@ impl LwmpApp {
     }
 
     fn update_window_title(&self, ctx: &egui::Context) {
-        let title = if let Some(item) = self.playlist.current_item() {
+        let title = if !self.state().has_file {
+            "lwmp".to_string()
+        } else if let Some(item) = self.playlist.current_item() {
             item.title.clone()
         } else if !self.state().stats.media_title.is_empty() {
             self.state().stats.media_title.clone()
@@ -1429,14 +1487,17 @@ impl LwmpApp {
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Back to Welcome (Right-click: Open File)");
                     if back_resp.clicked() {
+                        self.pending_play_label = None;
+                        self.pending_restore = None;
                         if let Some(player) = self.player.as_mut() {
                             player.stop();
                         }
                         self.panel = OverlayPanel::None;
                         self.restore_welcome_window_size(ctx);
+                        self.update_window_title(ctx);
                     }
                     if back_resp.secondary_clicked() {
-                        self.open_media_dialog(ctx);
+                        self.open_media_dialog(ctx, false);
                     }
 
                     let title_w = (rect.width() - 240.0).max(120.0);
@@ -1554,7 +1615,7 @@ impl LwmpApp {
                             )
                             .clicked()
                             {
-                                self.open_media_dialog(ctx);
+                                self.open_media_dialog(ctx, false);
                             }
                             ui.add_space(7.0);
                             if welcome_action_row(
@@ -1567,7 +1628,7 @@ impl LwmpApp {
                             )
                             .clicked()
                             {
-                                self.open_folder_dialog(ctx);
+                                self.open_folder_dialog(ctx, false);
                             }
                             ui.add_space(7.0);
                             if welcome_action_row(
@@ -2412,14 +2473,19 @@ impl LwmpApp {
             ui.add_space(10.0);
         }
 
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height())
-            .show(ui, |ui| match active_tab {
-                QuickTab::Video => self.render_quick_video(ctx, ui, pal),
-                QuickTab::Audio => self.render_quick_audio(ui, pal),
-                QuickTab::Subtitles => self.render_quick_subtitles(ctx, ui, pal),
-                QuickTab::Queue => self.render_queue(ctx, ui, pal),
-            });
+        if active_tab == QuickTab::Queue {
+            self.render_queue(ctx, ui, pal);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("quick_settings_scroll")
+                .max_height(ui.available_height())
+                .show(ui, |ui| match active_tab {
+                    QuickTab::Video => self.render_quick_video(ctx, ui, pal),
+                    QuickTab::Audio => self.render_quick_audio(ui, pal),
+                    QuickTab::Subtitles => self.render_quick_subtitles(ctx, ui, pal),
+                    QuickTab::Queue => {}
+                });
+        }
     }
 
     fn render_queue(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: Palette) {
@@ -2427,108 +2493,134 @@ impl LwmpApp {
             if glass_pill_button(ui, "queue_add_files", "+ Add Files", false, pal, 25.0, 11.0)
                 .clicked()
             {
-                self.open_queue_media_dialog(ctx);
+                self.open_media_dialog(ctx, true);
             }
             if glass_pill_button(ui, "queue_add_folder", "Folder…", false, pal, 25.0, 11.0)
                 .clicked()
             {
-                self.open_folder_dialog(ctx);
+                self.open_folder_dialog(ctx, true);
             }
             if !self.playlist.items.is_empty()
                 && glass_pill_button(ui, "queue_clear", "Clear", false, pal, 25.0, 11.0).clicked()
             {
                 self.playlist.items.clear();
                 self.playlist.current = None;
-                self.pending_play_label = None;
-                if let Some(player) = self.player.as_mut() {
-                    player.stop();
-                }
-                self.panel = OverlayPanel::None;
+                self.return_to_welcome(ctx);
             }
         });
         ui.add_space(7.0);
-        ui.label(
-            RichText::new(format!("{} items", self.playlist.items.len()))
-                .size(10.5)
-                .color(pal.text_muted),
-        );
-        ui.add_space(3.0);
+        let total = self.playlist.items.len();
+        let status_label = if total == 0 {
+            "Queue is empty — add files, folders, or Shift+Drop".to_string()
+        } else {
+            format!("{total} item{}", if total == 1 { "" } else { "s" })
+        };
+        ui.label(RichText::new(status_label).size(10.5).color(pal.text_muted));
+        ui.add_space(4.0);
 
+        let mut action: Option<(usize, u8)> = None;
         egui::ScrollArea::vertical()
+            .id_salt("queue_list_scroll")
+            .max_height(ui.available_height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut action = None;
-                for index in 0..self.playlist.items.len() {
+                for index in 0..total {
                     let item = &self.playlist.items[index];
                     let is_current = self.playlist.current == Some(index);
-                    ui.horizontal(|ui| {
-                        let title = if is_current {
-                            format!("▶ {}", item.title)
-                        } else {
-                            item.title.clone()
-                        };
-                        let play = ui
-                            .add_sized(
-                                [(ui.available_width() - 95.0).max(80.0), 29.0],
-                                egui::Button::new(RichText::new(title).size(11.0).color(
-                                    if is_current {
-                                        pal.accent
-                                    } else {
-                                        pal.text_primary
-                                    },
-                                ))
-                                .fill(if is_current {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                                } else {
-                                    Color32::TRANSPARENT
-                                }),
-                            )
-                            .on_hover_text(item.path.display().to_string());
-                        if play.clicked() {
-                            action = Some((index, 0));
-                        }
-                        if ui.small_button("↑").on_hover_text("Move up").clicked() {
-                            action = Some((index, 1));
-                        }
-                        if ui.small_button("↓").on_hover_text("Move down").clicked() {
-                            action = Some((index, 2));
-                        }
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Remove from queue")
-                            .clicked()
-                        {
-                            action = Some((index, 3));
-                        }
-                    });
-                }
-                if let Some((index, kind)) = action {
-                    match kind {
-                        0 => {
-                            self.playlist.select(index);
-                            self.load_playlist_current(ctx);
-                        }
-                        1 if index > 0 => {
-                            self.playlist.move_item(index, index - 1);
-                        }
-                        2 if index + 1 < self.playlist.items.len() => {
-                            self.playlist.move_item(index, index + 1);
-                        }
-                        3 => {
-                            let removing_current = self.playlist.current == Some(index);
-                            self.playlist.remove(index);
-                            if removing_current {
-                                if self.playlist.current_item().is_some() {
-                                    self.load_playlist_current(ctx);
-                                } else if let Some(player) = self.player.as_mut() {
-                                    player.stop();
-                                }
+                    let title = if is_current {
+                        format!("▶ {}", item.title)
+                    } else {
+                        item.title.clone()
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 29.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Remove from queue")
+                                .clicked()
+                            {
+                                action = Some((index, 3));
                             }
-                        }
-                        _ => {}
-                    }
+                            if ui
+                                .add_enabled(index + 1 < total, egui::Button::new("↓").small())
+                                .on_hover_text("Move down")
+                                .clicked()
+                            {
+                                action = Some((index, 2));
+                            }
+                            if ui
+                                .add_enabled(index > 0, egui::Button::new("↑").small())
+                                .on_hover_text("Move up")
+                                .clicked()
+                            {
+                                action = Some((index, 1));
+                            }
+                            let title_w = ui.available_width().max(60.0);
+                            let play = ui
+                                .add_sized(
+                                    [title_w, 29.0],
+                                    egui::Button::new(RichText::new(title).size(11.0).color(
+                                        if is_current {
+                                            pal.accent
+                                        } else {
+                                            pal.text_primary
+                                        },
+                                    ))
+                                    .wrap_mode(egui::TextWrapMode::Truncate)
+                                    .fill(if is_current {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    }),
+                                )
+                                .on_hover_text(item.path.display().to_string());
+                            if play.clicked() {
+                                action = Some((index, 0));
+                            }
+                        },
+                    );
                 }
             });
+
+        if let Some((index, kind)) = action {
+            match kind {
+                0 => {
+                    self.pending_restore = None;
+                    self.consecutive_load_errors = 0;
+                    self.playlist.select(index);
+                    self.load_playlist_current(ctx);
+                    self.save_session();
+                }
+                1 if index > 0 => {
+                    self.playlist.move_item(index, index - 1);
+                    self.save_session();
+                }
+                2 if index + 1 < self.playlist.items.len() => {
+                    self.playlist.move_item(index, index + 1);
+                    self.save_session();
+                }
+                3 => {
+                    let removing_current = self.playlist.current == Some(index);
+                    self.playlist.remove(index);
+                    if removing_current {
+                        self.pending_restore = None;
+                        self.consecutive_load_errors = 0;
+                        if self.playlist.current_item().is_some() {
+                            self.load_playlist_current(ctx);
+                            self.save_session();
+                        } else {
+                            self.return_to_welcome(ctx);
+                        }
+                    } else {
+                        self.save_session();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn render_quick_video(&mut self, ctx: &egui::Context, ui: &mut Ui, pal: Palette) {
@@ -3301,6 +3393,10 @@ impl eframe::App for LwmpApp {
                             player.seek_absolute(saved.position);
                         }
                         player.set_paused(saved.paused);
+                        if saved.paused {
+                            self.pending_play_label =
+                                Some(format!("Restored: {} (Paused)", self.current_title()));
+                        }
                     }
                     if let Some(label) = self.pending_play_label.take() {
                         self.show_osd(label);
