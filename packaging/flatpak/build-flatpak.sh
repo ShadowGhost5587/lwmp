@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MANIFEST="${ROOT_DIR}/packaging/flatpak/io.github.lwmp.Player.yml"
+TMP_MANIFEST="${ROOT_DIR}/.io.github.lwmp.Player.build.yml"
 BUILD_DIR="${ROOT_DIR}/build-dir"
 REPO_DIR="${ROOT_DIR}/repo"
 BUNDLE_PATH="${ROOT_DIR}/lwmp.flatpak"
@@ -21,6 +22,7 @@ if [ -f .cargo/config.toml ]; then
 fi
 
 cleanup() {
+  rm -f "${TMP_MANIFEST}"
   if [ "${HAD_CARGO_CFG}" -eq 1 ] && [ -f .cargo/config.toml.bak ]; then
     mv .cargo/config.toml.bak .cargo/config.toml
   else
@@ -38,6 +40,9 @@ echo "Validating desktop entry and AppStream metadata..."
 desktop-file-validate packaging/flatpak/io.github.lwmp.Player.desktop
 appstreamcli validate --no-net packaging/flatpak/io.github.lwmp.Player.metainfo.xml
 
+# flatpak-builder --sandbox requires local source dirs to sit inside the manifest directory.
+sed 's|path: \.\./\.\.|path: .|' "${MANIFEST}" > "${TMP_MANIFEST}"
+
 echo "Building Flatpak package..."
 flatpak-builder \
   --force-clean \
@@ -46,7 +51,7 @@ flatpak-builder \
   --install-deps-from=flathub \
   --repo="${REPO_DIR}" \
   "${BUILD_DIR}" \
-  "${MANIFEST}"
+  "${TMP_MANIFEST}"
 
 echo "Creating redistributable single-file Flatpak bundle: ${BUNDLE_PATH}"
 flatpak build-bundle "${REPO_DIR}" "${BUNDLE_PATH}" io.github.lwmp.Player

@@ -97,3 +97,5 @@ modules:
           - .flatpak-builder
           - build-dir
           - repo
+          - .io.github.lwmp.Player.build.yml
+          - lwmp.flatpak
