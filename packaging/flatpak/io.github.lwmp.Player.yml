@@ -72,7 +72,6 @@ modules:
       - -Djavascript=disabled
       - -Degl=enabled
       - -Dwayland=enabled
-      - -Dx11=enabled
       - -Dvaapi=enabled
     sources:
       - type: git
