@@ -1,6 +1,6 @@
 app-id: io.github.lwmp.Player
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '26.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -14,14 +14,6 @@ finish-args:
   - --socket=pulseaudio
   - --filesystem=xdg-videos:ro
   - --filesystem=xdg-music:ro
-
-add-extensions:
-  org.freedesktop.Platform.ffmpeg-full:
-    directory: lib/ffmpeg
-    version: '24.08'
-    add-ld-path: .
-    no-autodownload: false
-    autodelete: false
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
@@ -86,7 +78,6 @@ modules:
       - install -Dm644 packaging/flatpak/io.github.lwmp.Player.desktop /app/share/applications/io.github.lwmp.Player.desktop
       - install -Dm644 packaging/flatpak/io.github.lwmp.Player.metainfo.xml /app/share/metainfo/io.github.lwmp.Player.metainfo.xml
       - install -Dm644 packaging/flatpak/io.github.lwmp.Player.svg /app/share/icons/hicolor/scalable/apps/io.github.lwmp.Player.svg
-      - mkdir -p /app/lib/ffmpeg
     sources:
       - type: dir
         path: ../..

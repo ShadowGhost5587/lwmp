@@ -112,18 +112,18 @@ Once a release tag (such as `v0.1.0`) is published on GitHub Releases, prebuilt 
 
 ## Packaging & Installation (Flatpak)
 
-Flatpak is the primary packaged release target ([packaging/flatpak/io.github.lwmp.Player.yml](packaging/flatpak/io.github.lwmp.Player.yml)). It uses `org.freedesktop.Platform` `24.08`, requests `org.freedesktop.Platform.ffmpeg-full` for codecs, and builds `libass`, `libplacebo`, `mpv` (`libmpv`), and `lwmp` cleanly inside the Flatpak sandbox without network permission at runtime.
+Flatpak is the primary packaged release target ([packaging/flatpak/io.github.lwmp.Player.yml](packaging/flatpak/io.github.lwmp.Player.yml)). It uses `org.freedesktop.Platform` `26.08` (with Flathub's `org.freedesktop.Platform.codecs-extra//26.08-extra` runtime codecs) and builds `libass`, `libplacebo`, `mpv` (`libmpv`), and `lwmp` cleanly inside the Flatpak sandbox without network permission at runtime.
 
 ### Prerequisites
-Install `flatpak`, `flatpak-builder`, and the Freedesktop 24.08 runtime/SDK + Rust extension from Flathub:
+Install `flatpak`, `flatpak-builder`, `elfutils` (`eu-strip`), and the Freedesktop 26.08 runtime/SDK + Rust extension from Flathub:
 
 ```bash
 flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
 flatpak install --user -y flathub \
-  org.freedesktop.Platform//24.08 \
-  org.freedesktop.Sdk//24.08 \
-  org.freedesktop.Sdk.Extension.rust-stable//24.08 \
-  org.freedesktop.Platform.ffmpeg-full//24.08
+  org.freedesktop.Platform//26.08 \
+  org.freedesktop.Sdk//26.08 \
+  org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+  org.freedesktop.Platform.codecs-extra//26.08-extra
 ```
 
 ### Build & Install the Flatpak Bundle
