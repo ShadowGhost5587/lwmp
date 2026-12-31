@@ -19,6 +19,8 @@ build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:
     CARGO_HOME: /run/build/lwmp/cargo
+    LIBRARY_PATH: /app/lib
+    PKG_CONFIG_PATH: /app/lib/pkgconfig
     RUST_BACKTRACE: '1'
 
 cleanup:
