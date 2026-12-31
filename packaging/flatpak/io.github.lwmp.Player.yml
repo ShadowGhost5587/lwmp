@@ -72,7 +72,6 @@ modules:
       - -Dwayland=enabled
       - -Dx11=enabled
       - -Dvaapi=enabled
-      - -Dlibplacebo=enabled
     sources:
       - type: git
         url: https://github.com/mpv-player/mpv.git
